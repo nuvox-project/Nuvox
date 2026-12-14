@@ -340,12 +340,14 @@ fun MainScreen(
     LaunchedEffect(controller) {
         if (controller == null) return@LaunchedEffect
         val queueRestored = PlaybackQueue.attachAndRestore(controller)
-        if (!queueRestored && controller.currentMediaItem == null) {
+        if (!queueRestored && controller.isConnected && controller.currentMediaItem == null) {
             try {
                 val lastSong = RecentsStore.getRecents(context).first()
                     .maxByOrNull { it.playedAt }
 
-                if (lastSong != null && controller.currentMediaItem == null) {
+                if (lastSong != null && controller.isConnected && controller.currentMediaItem == null &&
+                    PlaybackQueue.queueFlow.value.isEmpty()
+                ) {
                     val mediaItem = MediaItem.Builder()
                         .setMediaId(lastSong.videoId)
                         .setUri(PlaybackQueue.playbackUri(lastSong.videoId))

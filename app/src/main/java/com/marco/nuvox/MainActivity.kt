@@ -20,12 +20,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import com.marco.nuvox.data.AppSettings
-import com.marco.nuvox.data.OkHttpDownloaderImpl
 import com.marco.nuvox.data.SharedSongSearch
 import com.marco.nuvox.data.SpotifyLinkResolver
 import com.marco.nuvox.data.SpotifyPlaylistImporter
-import com.marco.nuvox.data.YTMusicApi
-import com.marco.nuvox.data.catalogLanguage
 import com.marco.nuvox.data.parseSharedSong
 import com.marco.nuvox.player.PlaybackQueue
 import com.marco.nuvox.player.rememberMediaController
@@ -36,10 +33,6 @@ import com.marco.nuvox.ui.NuvoxOnboardingOverlay
 import com.marco.nuvox.ui.PlaybackShortcut
 import com.marco.nuvox.ui.playbackShortcut
 import com.marco.nuvox.ui.theme.NuvoxTheme
-import okhttp3.OkHttpClient
-import org.schabi.newpipe.extractor.NewPipe
-import org.schabi.newpipe.extractor.localization.ContentCountry
-import org.schabi.newpipe.extractor.localization.Localization
 
 class MainActivity : ComponentActivity() {
 
@@ -159,24 +152,6 @@ class MainActivity : ComponentActivity() {
         // Forzar orientación vertical estricta para evitar rotaciones o deformaciones no deseadas
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
 
-        // Ajustes de la app (SharedPreferences). Va primero para que todo lo
-        // demás pueda leerlos. Es idempotente: el servicio de reproducción
-        // también lo llama por si arranca sin pasar por la Activity.
-        AppSettings.init(this)
-
-        if (NewPipe.getDownloader() == null) {
-            NewPipe.init(
-                OkHttpDownloaderImpl(OkHttpClient()),
-                Localization(catalogLanguage(AppSettings.catalogCountry), AppSettings.catalogCountry),
-                ContentCountry(AppSettings.catalogCountry)
-            )
-        }
-
-        // Inicializa la cola de reproducción con el contexto de la app
-        PlaybackQueue.init(this)
-
-        // Restaura la sesión de Google y sincroniza el perfil activo de múltiples cuentas
-        YTMusicApi.restoreSession(this)
         AppSettings.syncAccountsState(this)
 
         // Solo en el arranque limpio: si el sistema recrea la Activity no se vuelve a reproducir el mismo link.

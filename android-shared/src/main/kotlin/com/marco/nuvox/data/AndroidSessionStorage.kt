@@ -19,8 +19,11 @@ class AndroidSessionStorage(context: Context) : SessionStorage {
 
     override fun putString(key: String, value: String) {
         synchronized(prefs) {
-            val encrypted = AppSecurity.encryptPlaintext(value)
-            // SharedPreferences elimina la clave cuando el valor es null.
+            // SharedPreferences elimina la clave si recibe null. Conservamos el valor anterior.
+            val encrypted = AppSecurity.encryptPlaintext(value) ?: run {
+                android.util.Log.w("NuvoxStorage", "No se pudo cifrar el valor. Se omitió la escritura.")
+                return
+            }
             prefs.edit().putString(key, encrypted).apply()
         }
     }

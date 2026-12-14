@@ -1738,14 +1738,14 @@ private class AccountController(private val scope: CoroutineScope) {
         tubeProfile = result.profile ?: tubeProfile
         val saved = tubeState.editLibrary {
             val library = tubeState.library
-            library.mergeSubscriptions(result.subscriptions)
-            library.mergeLikedVideos(result.liked)
-            library.mergeWatchLater(result.watchLater)
-            library.mergeHistory(result.history)
+            result.subscriptions?.let { library.mergeSubscriptions(it) }
+            result.liked?.let { library.mergeLikedVideos(it) }
+            result.watchLater?.let { library.mergeWatchLater(it) }
+            result.history?.let { library.mergeHistory(it) }
         }
         if (!saved) error = "No se pudieron guardar todos los cambios de Tube."
-        else if (result.profile == null) error = "Tube no pudo confirmar la sesión de YouTube."
-        return saved && result.profile != null
+        else if (result.syncError != null) error = result.syncError
+        return saved && result.syncError == null
     }
 
     fun synchronize() {

@@ -1,5 +1,6 @@
 package com.marco.nuvoxtube
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -30,11 +31,23 @@ data class TubeAccountProfile(
 
 data class TubeAccountSyncResult(
     val profile: TubeAccountProfile?,
-    val subscriptions: List<TubeSubscription>,
-    val liked: List<TubeVideo>,
-    val watchLater: List<TubeVideo>,
-    val history: List<TubeVideo>
-)
+    val subscriptions: List<TubeSubscription>?,
+    val liked: List<TubeVideo>?,
+    val watchLater: List<TubeVideo>?,
+    val history: List<TubeVideo>?
+) {
+    // null indica una consulta fallida. Una lista vacía es una respuesta válida.
+    val syncError: String? get() {
+        val missing = buildList {
+            if (profile == null) add("perfil")
+            if (subscriptions == null) add("suscripciones")
+            if (liked == null) add("Me gusta")
+            if (watchLater == null) add("Ver más tarde")
+            if (history == null) add("historial")
+        }
+        return if (missing.isEmpty()) null else "No se pudo sincronizar " + missing.joinToString()
+    }
+}
 
 /**
  * Cliente InnerTube autenticado contra www.youtube.com usando la cookie de sesión
@@ -59,11 +72,20 @@ object YouTubeAccountApi {
         .build()
 
     suspend fun syncAll(cookie: String): TubeAccountSyncResult = coroutineScope {
-        val profileJob = async(Dispatchers.IO) { runCatching { fetchAccountProfile(cookie) }.getOrNull() }
-        val subsJob = async(Dispatchers.IO) { runCatching { fetchSubscriptions(cookie) }.getOrDefault(emptyList()) }
-        val likedJob = async(Dispatchers.IO) { runCatching { fetchBrowseVideos(cookie, "VLLL", limit = 60) }.getOrDefault(emptyList()) }
-        val watchLaterJob = async(Dispatchers.IO) { runCatching { fetchBrowseVideos(cookie, "VLWL", limit = 60) }.getOrDefault(emptyList()) }
-        val historyJob = async(Dispatchers.IO) { runCatching { fetchBrowseVideos(cookie, "FEhistory", limit = 50) }.getOrDefault(emptyList()) }
+        fun <T> section(fetch: suspend () -> T) = async(Dispatchers.IO) {
+            try {
+                fetch()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val profileJob = section { fetchAccountProfile(cookie) }
+        val subsJob = section { fetchSubscriptions(cookie) }
+        val likedJob = section { fetchBrowseVideos(cookie, "VLLL", limit = 60) }
+        val watchLaterJob = section { fetchBrowseVideos(cookie, "VLWL", limit = 60) }
+        val historyJob = section { fetchBrowseVideos(cookie, "FEhistory", limit = 50) }
 
         TubeAccountSyncResult(
             profile = profileJob.await(),
@@ -84,7 +106,7 @@ object YouTubeAccountApi {
     }
 
     suspend fun fetchSubscriptions(cookie: String, limit: Int = 100): List<TubeSubscription> = withContext(Dispatchers.IO) {
-        val root = postInnerTube(BROWSE_URL, cookie, browseId = "FEchannels") ?: return@withContext emptyList()
+        val root = postInnerTube(BROWSE_URL, cookie, browseId = "FEchannels") ?: throw java.io.IOException("Suscripciones no disponibles")
         val collected = mutableListOf<TubeSubscription>()
         val seen = mutableSetOf<String>()
 
@@ -112,7 +134,7 @@ object YouTubeAccountApi {
     }
 
     suspend fun fetchBrowseVideos(cookie: String, browseId: String, limit: Int = 60): List<TubeVideo> = withContext(Dispatchers.IO) {
-        val root = postInnerTube(BROWSE_URL, cookie, browseId = browseId) ?: return@withContext emptyList()
+        val root = postInnerTube(BROWSE_URL, cookie, browseId = browseId) ?: throw java.io.IOException("Videos no disponibles")
         val collected = mutableListOf<TubeVideo>()
         val seen = mutableSetOf<String>()
 
@@ -172,6 +194,7 @@ object YouTubeAccountApi {
             val body = response.body?.string().orEmpty()
             if (body.isBlank()) return null
             runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
+                ?.takeUnless { "error" in it || it.isEmpty() }
         }
     }
 

@@ -160,6 +160,7 @@ fun LibraryScreen(
     onImportSpotify: () -> Unit
 ) {
     val context = LocalContext.current
+    val downloadVideos = rememberVideoDownloader()
     val coroutineScope = rememberCoroutineScope()
     val coverRefreshTried = remember { mutableSetOf<String>() }
     val backgroundBlack = Color(0xFF121212)
@@ -1593,19 +1594,9 @@ fun LibraryScreen(
                             .border(1.dp, Color(0xFF3B82F6).copy(alpha = 0.45f), RoundedCornerShape(14.dp))
                             .clickable {
                                 val listToDownload = targetSongs
-                                val folderMeta = pendingDownloadFolderMeta
                                 pendingDownloadTarget = null
                                 pendingDownloadFolderMeta = null
-                                coroutineScope.launch {
-                                    listToDownload.forEach { s ->
-                                        if (folderMeta != null) downloadSong(context, s, folderMeta.first, folderMeta.second, folderMeta.third)
-                                        else downloadSong(context, s)
-                                    }
-                                    snackbarHostState.showSnackbar(
-                                        if (listToDownload.size == 1) "Descargando video: \"${listToDownload.first().title}\""
-                                        else "Descargando ${listToDownload.size} videos en segundo plano..."
-                                    )
-                                }
+                                downloadVideos(listToDownload, 720)
                             }
                             .padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically

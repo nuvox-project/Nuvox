@@ -19,6 +19,11 @@ class MusicDownloadWorker(
     workerParams: WorkerParameters
 ) : CoroutineWorker(context, workerParams) {
 
+    private companion object {
+        const val MAX_RETRY_COUNT = 2
+        const val MAX_ATTEMPTS = MAX_RETRY_COUNT + 1
+    }
+
     private val downloader = MusicFileDownloader(OkHttpClient.Builder()
         .connectTimeout(60, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -50,9 +55,8 @@ class MusicDownloadWorker(
             }
 
             val safeTitle = title.replace(Regex("[\\\\/:*?\"<>|]"), "").trim()
-            // Android 10+ no permite escribir en getExternalStoragePublicDirectory sin
-            // MANAGE_EXTERNAL_STORAGE. Usamos getExternalFilesDir, que no requiere ningún
-            // permiso y funciona en todos los Android soportados.
+            // Conservamos una copia privada para reproducción offline y, desde Android 10,
+            // publicamos otra en Music/Nuvox mediante MediaStore.
             val musicDir = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC)
                 ?: context.filesDir  // fallback a almacenamiento interno si el externo no está disponible
             val baseNuvoxDir = File(musicDir, "Nuvox").apply { mkdirs() }
@@ -74,7 +78,17 @@ class MusicDownloadWorker(
             val tDespuesDeDescarga = System.currentTimeMillis()
 
             if (!descargaOk || !staging.renameTo(file)) {
-                return@withContext androidx.work.ListenableWorker.Result.retry()
+                return@withContext if (runAttemptCount < MAX_RETRY_COUNT) {
+                    androidx.work.ListenableWorker.Result.retry()
+                } else {
+                    androidx.work.ListenableWorker.Result.failure(
+                        musicDownloadError("No se pudo descargar la canción tras $MAX_ATTEMPTS intentos.")
+                    )
+                }
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !publishAudioToMusicFolder(context, file)) {
+                Log.w("NuvoxWorker", "No se pudo publicar el audio en Music/Nuvox; queda disponible dentro de Nuvox")
             }
 
             Log.d(
@@ -124,4 +138,5 @@ class MusicDownloadWorker(
             ForegroundInfo(notificationId, notification)
         }
     }
+
 }

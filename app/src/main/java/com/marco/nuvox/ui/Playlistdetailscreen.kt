@@ -197,6 +197,7 @@ fun PlaylistDetailScreen(
     onRelatedClick: ((String, String) -> Unit)? = null
 ) {
     val context = LocalContext.current
+    val downloadVideos = rememberVideoDownloader()
     val coroutineScope = rememberCoroutineScope()
 
     val playlists by PlaylistsStore.getPlaylists(context).collectAsState(initial = emptyList())
@@ -1055,18 +1056,7 @@ fun PlaylistDetailScreen(
                                 .clickable {
                                     val listToDownload = targetSongs
                                     pendingDownloadTarget = null
-                                    coroutineScope.launch {
-                                        listToDownload.forEach { s ->
-                                            downloadSong(
-                                                context = context,
-                                                song = s,
-                                                playlistId = playlistId,
-                                                playlistName = displayName,
-                                                playlistThumbnail = coverThumbnail ?: ""
-                                            )
-                                        }
-                                        snackbarHostState.showSnackbar("Descargando ${listToDownload.size} videos en segundo plano...")
-                                    }
+                                    downloadVideos(listToDownload, 720)
                                 }
                                 .padding(14.dp),
                             verticalAlignment = Alignment.CenterVertically

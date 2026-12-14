@@ -6,13 +6,9 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.media.AudioManager
 import android.net.Uri
-import android.os.Build
-import android.view.KeyEvent
 import android.widget.RemoteViews
 import androidx.core.graphics.drawable.toBitmap
 import coil.imageLoader
@@ -23,11 +19,14 @@ import com.marco.nuvox.data.FavoriteSong
 import com.marco.nuvox.data.FavoritesStore
 import com.marco.nuvox.data.songArtworkUri
 import com.marco.nuvox.player.PlaybackQueue
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -62,45 +61,26 @@ class NuvoxWidgetProvider : AppWidgetProvider() {
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
         val appCtx = context.applicationContext
-        when (intent.action) {
-            ACTION_PLAY_PAUSE -> {
-                val handledDirectly = PlaybackQueue.togglePlayPauseFromWidget(appCtx)
-                if (!handledDirectly) {
-                    wakeUpPlaybackServiceIfNeeded(appCtx, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
-                    dispatchMediaKey(appCtx, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
-                    val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                    val nextPlaying = !prefs.getBoolean(KEY_PLAYING, false)
-                    prefs.edit().putBoolean(KEY_PLAYING, nextPlaying).apply()
-                    updateAllWidgets(
-                        context = appCtx,
-                        title = prefs.getString(KEY_TITLE, "Sin reproducir") ?: "Sin reproducir",
-                        artist = prefs.getString(KEY_ARTIST, "Reproduciendo") ?: "",
-                        thumbnail = prefs.getString(KEY_THUMB, "") ?: "",
-                        isPlaying = nextPlaying
-                    )
-                }
-            }
-
-            ACTION_NEXT -> {
-                val handledDirectly = PlaybackQueue.skipToNextFromWidget(appCtx)
-                if (!handledDirectly) {
-                    wakeUpPlaybackServiceIfNeeded(appCtx, KeyEvent.KEYCODE_MEDIA_NEXT)
-                    dispatchMediaKey(appCtx, KeyEvent.KEYCODE_MEDIA_NEXT)
-                }
-            }
-
-            ACTION_PREV -> {
-                val handledDirectly = PlaybackQueue.skipToPreviousFromWidget(appCtx)
-                if (!handledDirectly) {
-                    wakeUpPlaybackServiceIfNeeded(appCtx, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
-                    dispatchMediaKey(appCtx, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
-                }
-            }
-
-            ACTION_FAVORITE -> {
-                val currentSong = PlaybackQueue.queueFlow.value.getOrNull(PlaybackQueue.currentIndexFlow.value)
-                if (currentSong != null) {
-                    widgetScope.launch {
+        val action = when (intent.action) {
+            ACTION_PLAY_PAUSE -> PlaybackQueue.WidgetAction.PLAY_PAUSE
+            ACTION_NEXT -> PlaybackQueue.WidgetAction.NEXT
+            ACTION_PREV -> PlaybackQueue.WidgetAction.PREVIOUS
+            ACTION_FAVORITE -> null
+            else -> return
+        }
+        val pending = goAsync()
+        widgetScope.launch {
+            try {
+                // El receptor tiene un tiempo limitado incluso si el servicio no responde.
+                withTimeoutOrNull(8_000L) {
+                    if (action != null) {
+                        withContext(Dispatchers.Main.immediate) {
+                            PlaybackQueue.handleWidgetAction(appCtx, action)
+                        }
+                    } else {
+                        PlaybackQueue.awaitRestore()
+                        val currentSong = PlaybackQueue.queueFlow.value
+                            .getOrNull(PlaybackQueue.currentIndexFlow.value) ?: return@withTimeoutOrNull
                         FavoritesStore.toggleFavorite(
                             appCtx,
                             FavoriteSong(
@@ -125,42 +105,13 @@ class NuvoxWidgetProvider : AppWidgetProvider() {
                         )
                     }
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                android.util.Log.w("NuvoxWidget", "Falló el control del widget (${error.javaClass.simpleName})")
+            } finally {
+                pending.finish()
             }
-        }
-    }
-
-    private fun wakeUpPlaybackServiceIfNeeded(context: Context, keyCode: Int) {
-        runCatching {
-            val pm = context.packageManager
-            val mediaSessionIntent = Intent("androidx.media3.session.MediaSessionService").apply {
-                setPackage(context.packageName)
-            }
-            val resolveInfo = pm.queryIntentServices(mediaSessionIntent, PackageManager.MATCH_ALL)
-                .firstOrNull()
-                ?.serviceInfo
-
-            if (resolveInfo != null) {
-                val serviceComponent = ComponentName(resolveInfo.packageName, resolveInfo.name)
-                val mediaButtonIntent = Intent(Intent.ACTION_MEDIA_BUTTON).apply {
-                    component = serviceComponent
-                    putExtra(Intent.EXTRA_KEY_EVENT, KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(mediaButtonIntent)
-                } else {
-                    context.startService(mediaButtonIntent)
-                }
-            }
-        }
-    }
-
-    private fun dispatchMediaKey(context: Context, keyCode: Int) {
-        runCatching {
-            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-            val downEvent = KeyEvent(KeyEvent.ACTION_DOWN, keyCode)
-            val upEvent = KeyEvent(KeyEvent.ACTION_UP, keyCode)
-            audioManager.dispatchMediaKeyEvent(downEvent)
-            audioManager.dispatchMediaKeyEvent(upEvent)
         }
     }
 

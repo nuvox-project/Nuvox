@@ -59,8 +59,6 @@ import com.marco.nuvox.data.YTMusicApi
 import com.marco.nuvox.data.formatBytes
 import com.marco.nuvox.player.EqualizerSettingsSection
 import com.marco.nuvox.player.SleepTimer
-import com.marco.nuvox.player.rememberMediaController
-import com.marco.nuvox.ui.components.SleepTimerSheet
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -278,7 +276,7 @@ fun SettingsScreen(
     onBackClick: () -> Unit,
     onLoginClick: () -> Unit,
     onClearPlaybackHistory: (() -> Unit)? = null,
-    onSleepTimerClick: (() -> Unit)? = null
+    onSleepTimerClick: () -> Unit
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
@@ -300,7 +298,6 @@ fun SettingsScreen(
     var cacheBytes by remember { mutableStateOf<Long?>(null) }
     var cacheRefresh by remember { mutableIntStateOf(0) }
     var confirmClear by remember { mutableStateOf<ClearTarget?>(null) }
-    var showSleepTimerLocal by remember { mutableStateOf(false) }
     var showLyricsModels by remember { mutableStateOf(false) }
 
     var showAccountSwitcher by remember { mutableStateOf(false) }
@@ -310,8 +307,6 @@ fun SettingsScreen(
     var showFaqSheet by remember { mutableStateOf(false) }
     var showAboutSheet by remember { mutableStateOf(false) }
 
-    val controllerState = rememberMediaController()
-    val controller = controllerState.value
     val sleepTimerRemaining by SleepTimer.remainingMillis.collectAsState()
 
     val exportBackupLauncher = rememberLauncherForActivityResult(
@@ -789,13 +784,7 @@ fun SettingsScreen(
                                     badgeText = sleepTimerBadge,
                                     highlightIcon = isTimerActive,
                                     accent = accent,
-                                    onClick = {
-                                        if (onSleepTimerClick != null) {
-                                            onSleepTimerClick()
-                                        } else {
-                                            showSleepTimerLocal = true
-                                        }
-                                    }
+                                    onClick = onSleepTimerClick
                                 )
                             }
 
@@ -1205,13 +1194,6 @@ fun SettingsScreen(
                 confirmClear = null
             },
             onDismiss = { confirmClear = null }
-        )
-    }
-
-    if (showSleepTimerLocal && controller != null) {
-        SleepTimerSheet(
-            player = controller,
-            onDismiss = { showSleepTimerLocal = false }
         )
     }
 

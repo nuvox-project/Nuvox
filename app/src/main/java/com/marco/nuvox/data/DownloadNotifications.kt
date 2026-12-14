@@ -23,7 +23,7 @@ object DownloadNotifications {
                 CHANNEL_NAME,
                 NotificationManager.IMPORTANCE_LOW // Sin sonido, no molesta al usuario
             ).apply {
-                description = "Progreso de descargas de canciones"
+                description = "Progreso de descargas de audio y video"
                 setShowBadge(false)
             }
             manager.createNotificationChannel(channel)
@@ -33,9 +33,13 @@ object DownloadNotifications {
     /**
      * Construye la notificación que se muestra mientras dura la descarga.
      */
-    fun buildDownloadingNotification(context: Context, songTitle: String): NotificationCompat.Builder {
+    fun buildDownloadingNotification(
+        context: Context,
+        songTitle: String,
+        isVideo: Boolean = false
+    ): NotificationCompat.Builder {
         return NotificationCompat.Builder(context, CHANNEL_ID)
-            .setContentTitle("Descargando")
+            .setContentTitle(if (isVideo) "Descargando video" else "Descargando audio")
             .setContentText(songTitle)
             .setSmallIcon(R.drawable.ic_stat_download) // <-- ícono simple, no el mipmap
             .setOngoing(true)

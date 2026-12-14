@@ -66,7 +66,7 @@ object PlaylistsStore {
 
     private suspend fun editPlaylists(context: Any, transform: (List<Playlist>) -> List<Playlist>) {
         ds(context).edit { preferences ->
-            val current = Json.decodeFromString<List<Playlist>>(preferences[PLAYLISTS_KEY] ?: "[]")
+            val current = Json.libraryListOrNull<Playlist>(preferences[PLAYLISTS_KEY] ?: "[]") ?: return@edit
             val updated = transform(current)
             if (updated != current) preferences[PLAYLISTS_KEY] = Json.encodeToString(updated)
         }
@@ -107,11 +107,7 @@ object PlaylistsStore {
     suspend fun saveNewPlaylist(context: Any, name: String, songs: List<FavoriteSong>) {
         ds(context).edit { preferences ->
             val currentJson = preferences[PLAYLISTS_KEY] ?: "[]"
-            val currentList = try {
-                Json.decodeFromString<List<Playlist>>(currentJson).toMutableList()
-            } catch (e: Exception) {
-                mutableListOf()
-            }
+            val currentList = Json.libraryListOrNull<Playlist>(currentJson)?.toMutableList() ?: return@edit
 
             val newPlaylist = Playlist(
                 id = UUID.randomUUID().toString(),
@@ -147,11 +143,7 @@ object PlaylistsStore {
 
         ds(context).edit { preferences ->
             val currentJson = preferences[PLAYLISTS_KEY] ?: "[]"
-            val currentList = try {
-                Json.decodeFromString<List<Playlist>>(currentJson).toMutableList()
-            } catch (e: Exception) {
-                mutableListOf()
-            }
+            val currentList = Json.libraryListOrNull<Playlist>(currentJson)?.toMutableList() ?: return@edit
             currentList.add(0, createdPlaylist)
             preferences[PLAYLISTS_KEY] = Json.encodeToString(currentList)
         }
@@ -177,11 +169,7 @@ object PlaylistsStore {
         }
         ds(context).edit { preferences ->
             val currentJson = preferences[PLAYLISTS_KEY] ?: "[]"
-            val currentList = try {
-                Json.decodeFromString<List<Playlist>>(currentJson).toMutableList()
-            } catch (e: Exception) {
-                mutableListOf()
-            }
+            val currentList = Json.libraryListOrNull<Playlist>(currentJson)?.toMutableList() ?: return@edit
 
             val index = currentList.indexOfFirst { it.id == playlistId }
             if (index != -1) {
@@ -197,11 +185,7 @@ object PlaylistsStore {
     suspend fun removeSongFromPlaylist(context: Any, playlistId: String, videoId: String) {
         ds(context).edit { preferences ->
             val currentJson = preferences[PLAYLISTS_KEY] ?: "[]"
-            val currentList = try {
-                Json.decodeFromString<List<Playlist>>(currentJson).toMutableList()
-            } catch (e: Exception) {
-                mutableListOf()
-            }
+            val currentList = Json.libraryListOrNull<Playlist>(currentJson)?.toMutableList() ?: return@edit
 
             val index = currentList.indexOfFirst { it.id == playlistId }
             if (index != -1) {
@@ -218,11 +202,7 @@ object PlaylistsStore {
         if (videoIds.isEmpty()) return
         ds(context).edit { preferences ->
             val currentJson = preferences[PLAYLISTS_KEY] ?: "[]"
-            val currentList = try {
-                Json.decodeFromString<List<Playlist>>(currentJson).toMutableList()
-            } catch (e: Exception) {
-                mutableListOf()
-            }
+            val currentList = Json.libraryListOrNull<Playlist>(currentJson)?.toMutableList() ?: return@edit
 
             val index = currentList.indexOfFirst { it.id == playlistId }
             if (index != -1) {
@@ -238,11 +218,7 @@ object PlaylistsStore {
     suspend fun deletePlaylist(context: Any, playlistId: String) {
         ds(context).edit { preferences ->
             val currentJson = preferences[PLAYLISTS_KEY] ?: "[]"
-            val currentList = try {
-                Json.decodeFromString<List<Playlist>>(currentJson).toMutableList()
-            } catch (e: Exception) {
-                mutableListOf()
-            }
+            val currentList = Json.libraryListOrNull<Playlist>(currentJson)?.toMutableList() ?: return@edit
 
             currentList.removeAll { it.id == playlistId }
 

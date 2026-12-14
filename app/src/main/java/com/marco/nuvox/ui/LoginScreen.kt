@@ -11,13 +11,19 @@ import android.webkit.WebViewClient
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import com.marco.nuvox.data.AppSecurity
 import com.marco.nuvox.data.AppSettings
 import com.marco.nuvox.data.YTMusicApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
@@ -67,6 +73,11 @@ private fun Context.findActivity(): Activity? {
         ctx = ctx.baseContext
     }
     return null
+}
+
+private fun clearLoginCookies() {
+    val manager = CookieManager.getInstance()
+    manager.removeAllCookies { manager.flush() }
 }
 
 private const val PROFILE_PHOTO_JS = """
@@ -122,36 +133,34 @@ private const val PROFILE_PHOTO_JS = """
 fun LoginScreen(onLoginSuccess: () -> Unit) {
     val context = LocalContext.current
     val scope = androidx.compose.runtime.rememberCoroutineScope()
-    var detectedAccountsHost = remember { "accounts.google.com" }
-    var webViewRef: WebView? = remember { null }
+    var detectedAccountsHost by rememberSaveable { mutableStateOf("accounts.google.com") }
+    var loginCompleted by remember { mutableStateOf(false) }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(context) {
         onDispose {
-            // Si se cierra el login sin completarlo (botón atrás), se descarta el
-            // alta pendiente y se vuelve a la cuenta anterior. En un cambio de
-            // configuración no se cancela: el WebView se recrea y el login sigue.
-            if (context.findActivity()?.isChangingConfigurations != true) {
+            // Al recrear la actividad, el nuevo WebView necesita las cookies del login en curso.
+            if (!loginCompleted && context.findActivity()?.isChangingConfigurations != true) {
                 AppSettings.cancelPendingAddAccount(context)
-            }
-            // Limpiar caché en RAM y formulario al cerrar la pantalla de login
-            webViewRef?.apply {
-                stopLoading()
-                clearCache(true)
-                clearFormData()
-                clearHistory()
-                destroy()
-            }
-            CookieManager.getInstance().removeAllCookies {
-                CookieManager.getInstance().flush()
+                clearLoginCookies()
             }
         }
     }
 
     AndroidView(
         modifier = Modifier.fillMaxSize(),
+        onReset = null,
+        onRelease = { view: WebView ->
+            view.webViewClient = WebViewClient()
+            view.stopLoading()
+            if (context.findActivity()?.isChangingConfigurations != true) {
+                view.clearCache(true)
+                view.clearFormData()
+                view.clearHistory()
+            }
+            view.destroy()
+        },
         factory = {
             WebView(context).apply {
-                webViewRef = this
                 settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
@@ -173,6 +182,8 @@ fun LoginScreen(onLoginSuccess: () -> Unit) {
                 }
 
                 webViewClient = object : WebViewClient() {
+                    private var loginJob: Job? = null
+
                     override fun shouldOverrideUrlLoading(
                         view: WebView?,
                         request: android.webkit.WebResourceRequest?
@@ -207,6 +218,7 @@ fun LoginScreen(onLoginSuccess: () -> Unit) {
 
                     override fun onPageFinished(view: WebView?, url: String?) {
                         super.onPageFinished(view, url)
+                        if (loginCompleted || loginJob?.isActive == true) return
 
                         val musicCookie = CookieManager.getInstance().getCookie(MUSIC_COOKIE_DOMAIN)
                         val accountsCookie = CookieManager.getInstance()
@@ -218,7 +230,7 @@ fun LoginScreen(onLoginSuccess: () -> Unit) {
                         )
 
                         if (musicCookie != null && musicCookie.contains("SAPISID")) {
-                            scope.launch {
+                            loginJob = scope.launch {
                                 YTMusicApi.loginWithCookies(
                                     context = context,
                                     musicCookie = musicCookie,
@@ -244,11 +256,13 @@ fun LoginScreen(onLoginSuccess: () -> Unit) {
                                 // Registrar la cuenta ANTES de navegar. Es el único
                                 // punto de creación: evita la cuenta fantasma y los
                                 // duplicados al agregar una cuenta.
+                                ensureActive()
                                 AppSettings.onLoginDetected(context)
+                                loginCompleted = true
 
                                 // Una vez capturadas y cifradas las cookies en AppSettings,
                                 // limpiamos las cookies residuales del WebView por seguridad
-                                CookieManager.getInstance().removeAllCookies { CookieManager.getInstance().flush() }
+                                clearLoginCookies()
                                 onLoginSuccess()
                             }
                         }
@@ -304,7 +318,9 @@ private fun runProfilePhotoExtraction(
         val parsed = parseProfilePhotoResult(rawResult)
         if (parsed.chosen == null && attempt == 1) {
             view.postDelayed({
-                runProfilePhotoExtraction(view, attempt = 2, onResult = onResult)
+                if (view.isAttachedToWindow) {
+                    runProfilePhotoExtraction(view, attempt = 2, onResult = onResult)
+                }
             }, 2000L)
             onResult(null, parsed.avatarIdMatches, true)
         } else {

@@ -457,6 +457,7 @@ class PlaybackService : MediaSessionService() {
         mediaSession = MediaSession.Builder(this, exoPlayer)
             .setSessionActivity(sessionActivityPendingIntent)
             .build()
+        PlaybackQueue.registerServicePlayer(exoPlayer)
     }
 
     private fun updateTransitions() {
@@ -644,6 +645,7 @@ class PlaybackService : MediaSessionService() {
         headphonesResume.release()
         equalizer.release()
         serviceScope.cancel()
+        PlaybackQueue.detachPlayer(exoPlayer)
         exoPlayer.release()
         mediaSession?.release()
         mediaSession = null

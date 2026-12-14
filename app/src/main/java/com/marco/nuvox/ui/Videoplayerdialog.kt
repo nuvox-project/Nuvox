@@ -3,15 +3,12 @@
 package com.marco.nuvox.ui
 
 import android.app.Activity
-import android.content.ContentValues
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
-import android.provider.MediaStore
 import android.view.SurfaceView
 import android.view.WindowManager
 import android.widget.Toast
@@ -93,11 +90,12 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.marco.nuvox.data.AppSettings
-import com.marco.nuvox.data.DownloadedSong
+import com.marco.nuvox.data.DownloadStatus
 import com.marco.nuvox.data.DownloadsStore
 import com.marco.nuvox.data.SearchResult
 import com.marco.nuvox.data.SponsorSegment
 import com.marco.nuvox.data.VideoPlaybackSources
+import com.marco.nuvox.data.VIDEO_USER_AGENT
 import com.marco.nuvox.data.YTMusicApi
 import com.marco.nuvox.data.downloadSong
 import com.marco.nuvox.data.fetchSponsorBlockSegments
@@ -112,13 +110,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
 import kotlin.math.roundToInt
-
-private const val VIDEO_USER_AGENT =
-    "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
 
 // Paleta oficial de Nuvox
 private val NuvoxGreen = Color(0xFF1ED760)
@@ -140,83 +132,6 @@ private enum class SettingsSubMenu {
     SPEED,
     SLEEP_TIMER,
     DOWNLOAD
-}
-
-suspend fun downloadVideoFile(
-    context: Context,
-    song: SearchResult,
-    preferredHeight: Int = 720
-): Boolean = withContext(Dispatchers.IO) {
-    val appCtx = context.applicationContext
-    try {
-        val sources = runCatching {
-            YTMusicApi.getVideoSources(song.videoId, maxHeight = preferredHeight)
-        }.getOrNull()
-
-        val downloadUrl = sources?.progressiveUrl
-            ?: sources?.videoOnlyUrl
-            ?: YTMusicApi.getAudioUrl(song.videoId)
-            ?: return@withContext false
-
-        val downloadsDir = File(appCtx.filesDir, "downloads").apply { mkdirs() }
-        val safeTitle = song.title.replace(Regex("[^a-zA-Z0-9._\\- ]"), "_").take(50).trim()
-        val targetFile = File(downloadsDir, "${song.videoId}_${safeTitle}.mp4")
-
-        val connection = (URL(downloadUrl).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
-            readTimeout = 30_000
-            setRequestProperty("User-Agent", VIDEO_USER_AGENT)
-        }
-
-        if (connection.responseCode !in 200..299) return@withContext false
-
-        connection.inputStream.use { input ->
-            FileOutputStream(targetFile).use { output ->
-                val buffer = ByteArray(16 * 1024)
-                var read: Int
-                while (input.read(buffer).also { read = it } != -1) {
-                    output.write(buffer, 0, read)
-                }
-                output.flush()
-            }
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            runCatching {
-                val values = ContentValues().apply {
-                    put(MediaStore.Video.Media.DISPLAY_NAME, "${safeTitle}_${song.artist}.mp4")
-                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                    put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/Nuvox")
-                }
-                val resolver = appCtx.contentResolver
-                val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-                if (uri != null) {
-                    resolver.openOutputStream(uri)?.use { outStream ->
-                        targetFile.inputStream().use { inStream ->
-                            inStream.copyTo(outStream)
-                        }
-                    }
-                }
-            }
-        }
-
-        DownloadsStore.addDownload(
-            appCtx,
-            DownloadedSong(
-                videoId = song.videoId,
-                title = song.title,
-                artist = song.artist,
-                thumbnail = song.thumbnail,
-                localPath = targetFile.absolutePath,
-                downloadedAt = System.currentTimeMillis(),
-                isVideo = true
-            )
-        )
-        true
-    } catch (e: Exception) {
-        e.printStackTrace()
-        false
-    }
 }
 
 private fun buildVideoMediaSource(
@@ -396,7 +311,9 @@ fun VideoPlayerDialog(
     var showSettingsSheet by remember { mutableStateOf(false) }
     var settingsSubMenu by remember { mutableStateOf(SettingsSubMenu.MAIN) }
     var showQueuePanel by remember { mutableStateOf(false) }
-    var isLocalVideoDownloading by remember { mutableStateOf(false) }
+    val downloadVideos = rememberVideoDownloader()
+    val downloadingIds by DownloadStatus.downloading.collectAsState()
+    val videoProgress by videoDownloadProgress.collectAsState()
     var hidePlayedInQueue by remember { mutableStateOf(false) }
 
     val sleepRemainingMs by SleepTimer.remainingMillis.collectAsState()
@@ -527,7 +444,7 @@ fun VideoPlayerDialog(
         val localDownloadedFile = withContext(Dispatchers.IO) {
             runCatching {
                 val allDownloads = DownloadsStore.getDownloads(context).first()
-                val found = allDownloads.find { it.videoId == video.videoId }
+                val found = allDownloads.find { it.videoId == video.videoId && it.isVideo }
                 val file = found?.let { File(it.localPath) }
                 if (file != null && file.exists() && file.name.endsWith(".mp4", ignoreCase = true)) {
                     file
@@ -1272,8 +1189,8 @@ fun VideoPlayerDialog(
                                     }
                                 )
 
-                                val dlLabel = when {
-                                    isDownloading || isLocalVideoDownloading -> "Descargando..."
+                                val dlLabel = videoProgress[video.videoId] ?: when {
+                                    isDownloading || video.videoId in downloadingIds -> "En cola…"
                                     isDownloaded -> "Guardado"
                                     else -> "Audio o Video MP4"
                                 }
@@ -1387,18 +1304,7 @@ fun VideoPlayerDialog(
                                     valueLabel = "${selectedQualityHeight}p MP4",
                                     onClick = {
                                         showSettingsSheet = false
-                                        isLocalVideoDownloading = true
-                                        Toast.makeText(context, "Descargando video MP4: \"${video.title}\"...", Toast.LENGTH_SHORT).show()
-                                        coroutineScope.launch {
-                                            val ok = downloadVideoFile(context, video, selectedQualityHeight)
-                                            isLocalVideoDownloading = false
-                                            Toast.makeText(
-                                                context,
-                                                if (ok) "Video MP4 guardado en Descargas y Galería"
-                                                else "No se pudo descargar el video",
-                                                Toast.LENGTH_SHORT
-                                            ).show()
-                                        }
+                                        downloadVideos(listOf(video), selectedQualityHeight)
                                     }
                                 )
                                 if (queueSongs.size > 1) {
@@ -1423,13 +1329,7 @@ fun VideoPlayerDialog(
                                         onClick = {
                                             val batch = queueSongs.filter { it.videoId !in hiddenQueueIds }
                                             showSettingsSheet = false
-                                            isLocalVideoDownloading = true
-                                            Toast.makeText(context, "Descargando ${batch.size} videos MP4...", Toast.LENGTH_SHORT).show()
-                                            coroutineScope.launch {
-                                                batch.forEach { s -> downloadVideoFile(context, s, selectedQualityHeight) }
-                                                isLocalVideoDownloading = false
-                                                Toast.makeText(context, "${batch.size} videos MP4 descargados", Toast.LENGTH_SHORT).show()
-                                            }
+                                            downloadVideos(batch, selectedQualityHeight)
                                         }
                                     )
                                 }

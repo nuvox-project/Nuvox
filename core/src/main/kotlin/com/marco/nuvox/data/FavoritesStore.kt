@@ -61,11 +61,7 @@ object FavoritesStore {
     suspend fun toggleFavorite(context: Any, song: FavoriteSong) {
         ds(context).edit { preferences ->
             val currentJson = preferences[FAVORITES_KEY] ?: "[]"
-            val currentList = try {
-                Json.decodeFromString<List<FavoriteSong>>(currentJson).toMutableList()
-            } catch (e: Exception) {
-                mutableListOf()
-            }
+            val currentList = Json.libraryListOrNull<FavoriteSong>(currentJson)?.toMutableList() ?: return@edit
             val exists = currentList.any { it.videoId == song.videoId }
             if (exists) {
                 currentList.removeAll { it.videoId == song.videoId }
@@ -80,11 +76,7 @@ object FavoritesStore {
         if (videoIds.isEmpty()) return
         ds(context).edit { preferences ->
             val currentJson = preferences[FAVORITES_KEY] ?: "[]"
-            val currentList = try {
-                Json.decodeFromString<List<FavoriteSong>>(currentJson).toMutableList()
-            } catch (e: Exception) {
-                mutableListOf()
-            }
+            val currentList = Json.libraryListOrNull<FavoriteSong>(currentJson)?.toMutableList() ?: return@edit
             currentList.removeAll { it.videoId in videoIds }
             preferences[FAVORITES_KEY] = Json.encodeToString(currentList)
         }

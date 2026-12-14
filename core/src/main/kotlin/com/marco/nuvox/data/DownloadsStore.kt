@@ -94,11 +94,7 @@ object DownloadsStore {
     suspend fun removeDownload(context: Any, videoId: String) {
         ds(context).edit { preferences ->
             val jsonString = preferences[DOWNLOADED_SONGS_KEY] ?: "[]"
-            val currentList = try {
-                jsonParser.decodeFromString<List<DownloadedSong>>(jsonString).toMutableList()
-            } catch (e: Exception) {
-                mutableListOf()
-            }
+            val currentList = jsonParser.libraryListOrNull<DownloadedSong>(jsonString)?.toMutableList() ?: return@edit
 
             currentList.removeAll { it.videoId == videoId }
             preferences[DOWNLOADED_SONGS_KEY] = jsonParser.encodeToString(currentList)
@@ -109,11 +105,7 @@ object DownloadsStore {
     suspend fun removePlaylistDownloads(context: Any, playlistId: String) {
         ds(context).edit { preferences ->
             val jsonString = preferences[DOWNLOADED_SONGS_KEY] ?: "[]"
-            val currentList = try {
-                jsonParser.decodeFromString<List<DownloadedSong>>(jsonString).toMutableList()
-            } catch (e: Exception) {
-                mutableListOf()
-            }
+            val currentList = jsonParser.libraryListOrNull<DownloadedSong>(jsonString)?.toMutableList() ?: return@edit
             currentList.removeAll { it.playlistId == playlistId }
             preferences[DOWNLOADED_SONGS_KEY] = jsonParser.encodeToString(currentList)
         }

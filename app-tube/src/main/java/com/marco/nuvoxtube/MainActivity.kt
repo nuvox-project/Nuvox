@@ -587,7 +587,7 @@ fun NuvoxTubeApp(
                         viewModel.toggleSubscription(current)
                     },
                     onToggleLike = {
-                        viewModel.toggleLike(current)
+                        if (playerController.canLikePlayingVideo(current.id)) viewModel.toggleLike(current)
                     },
                     onOpenChannel = { channelTarget = current },
                     onChannelClick = { channelTarget = it },
@@ -1428,12 +1428,14 @@ private fun TubePlayerScreen(
                         if (onOpenPlaylist != null) {
                             ActionPill(Icons.Rounded.PlaylistPlay, "Playlist", onClick = onOpenPlaylist)
                         }
-                        ActionPill(
-                            icon = Icons.Rounded.ThumbUp,
-                            text = if (isLiked) "Te gusta" else "Me gusta",
-                            active = isLiked,
-                            onClick = onToggleLike
-                        )
+                        if (state.error == null && !state.isBuffering) {
+                            ActionPill(
+                                icon = Icons.Rounded.ThumbUp,
+                                text = if (isLiked) "Te gusta" else "Me gusta",
+                                active = isLiked,
+                                onClick = onToggleLike
+                            )
+                        }
                         ActionPill(
                             icon = Icons.Rounded.Headphones,
                             text = if (state.audioOnly) "Solo Audio: ON" else "Solo Audio",

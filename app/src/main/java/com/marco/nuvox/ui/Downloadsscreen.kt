@@ -26,6 +26,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -52,8 +53,11 @@ import java.io.File
 import com.marco.nuvox.data.SearchResult
 import com.marco.nuvox.data.deleteDownload
 import com.marco.nuvox.data.deletePlaylistDownloads
+import com.marco.nuvox.data.publishAudioToMusicFolder
 import com.marco.nuvox.data.toSearchResult
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun DownloadsScreen(
@@ -67,6 +71,16 @@ fun DownloadsScreen(
     val playlists by PlaylistsStore.getPlaylists(context).collectAsState(initial = emptyList())
     val albums by AlbumsStore.getSavedAlbums(context).collectAsState(initial = emptyList())
     val downloadingIds by DownloadStatus.downloading.collectAsState()
+
+    LaunchedEffect(downloads) {
+        withContext(Dispatchers.IO) {
+            downloads.asSequence()
+                .filterNot { it.isVideo }
+                .map { File(it.localPath) }
+                .filter { it.isFile }
+                .forEach { publishAudioToMusicFolder(context, it) }
+        }
+    }
 
     val (playlistGroups, singleSongs) = remember(downloads, playlists, albums) {
         val groups = linkedMapOf<String, MutableList<DownloadedSong>>()

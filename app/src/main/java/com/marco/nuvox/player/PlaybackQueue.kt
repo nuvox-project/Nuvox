@@ -9,6 +9,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.session.MediaController
 import com.marco.nuvox.data.AppSettings
 import com.marco.nuvox.data.DownloadsStore
 import com.marco.nuvox.data.QueueStore
@@ -48,7 +49,6 @@ object PlaybackQueue {
     private const val EXTRA_VIEWS = "nuvox.views"
 
     private const val AUDIO_RESOLUTION_TIMEOUT_MS = 12_000L
-    private const val RESTORE_WAIT_MS = 5_000L
 
     private val _queue = MutableStateFlow<List<SearchResult>>(emptyList())
     val queueFlow: StateFlow<List<SearchResult>> = _queue.asStateFlow()
@@ -145,6 +145,7 @@ object PlaybackQueue {
 
     private var appContext: Context? = null
 
+    private var servicePlayer: Player? = null
     private var attachedPlayer: Player? = null
     private var attachedListener: Player.Listener? = null
     private var pendingLoadingListener: Player.Listener? = null
@@ -195,21 +196,22 @@ object PlaybackQueue {
                     restored.currentIndex
                 }
 
-                synchronized(queueMutationLock) {
-                    _queue.value = dedupedQueue
-                    _currentIndex.value = newCurrentIndex.coerceIn(-1, dedupedQueue.size - 1)
-                    _shuffleEnabled.value = restored.shuffleEnabled
-                    _repeatMode.value = restored.repeatMode
-                    if (_sourcePlaylist.value == null) _sourcePlaylist.value = loadPersistedSourcePlaylist()
-                }
-
-                if (hadDuplicates) {
-                    requestPersist()
-                }
-
-                withContext(Dispatchers.Main) {
+                val source = loadPersistedSourcePlaylist()
+                withContext(Dispatchers.Main.immediate) {
                     val player = attachedPlayer
-                    if (player != null && player.mediaItemCount == 0) {
+                    // Una elección del usuario durante la lectura tiene prioridad sobre el disco.
+                    synchronized(queueMutationLock) {
+                        if (_queue.value.isNotEmpty() || (player?.mediaItemCount ?: 0) > 0) return@withContext
+                        _queue.value = dedupedQueue
+                        _currentIndex.value = newCurrentIndex.coerceIn(-1, dedupedQueue.size - 1)
+                        _shuffleEnabled.value = restored.shuffleEnabled
+                        _repeatMode.value = restored.repeatMode
+                        if (_sourcePlaylist.value == null) _sourcePlaylist.value = source
+                    }
+                    if (hadDuplicates) requestPersist()
+                    if (player != null) {
+                        player.shuffleModeEnabled = restored.shuffleEnabled
+                        player.repeatMode = toExoRepeatMode(restored.repeatMode)
                         pushQueueStateIntoPlayer(player)
                     }
                     syncWidgetIfChanged()
@@ -222,8 +224,12 @@ object PlaybackQueue {
         }
     }
 
+    internal suspend fun awaitRestore() = restoreDone.await()
+
     suspend fun attachAndRestore(player: Player): Boolean {
-        withTimeoutOrNull(RESTORE_WAIT_MS) { restoreDone.await() }
+        // Solo se consulta Recientes cuando la lectura terminó y la cola está vacía.
+        awaitRestore()
+        if (player is MediaController && !player.isConnected) return false
         ensureBound(player)
         syncWidgetIfChanged()
         return _queue.value.isNotEmpty() || player.mediaItemCount > 0
@@ -280,74 +286,75 @@ object PlaybackQueue {
         )
     }
 
-    /**
-     * Controles directos invocados desde NuvoxWidgetProvider para respuesta instantánea en 2do plano.
-     */
-    fun togglePlayPauseFromWidget(context: Context): Boolean {
-        if (appContext == null) init(context)
-        val player = attachedPlayer ?: return false
-        internalScope.launch {
-            if (player.mediaItemCount == 0 && _queue.value.isNotEmpty()) {
-                pushQueueStateIntoPlayer(player)
+    internal enum class WidgetAction { PLAY_PAUSE, NEXT, PREVIOUS }
+
+    internal suspend fun handleWidgetAction(context: Context, action: WidgetAction) {
+        awaitRestore()
+        val active = attachedPlayer ?: servicePlayer
+        if (active != null) {
+            applyWidgetAction(active, action)
+        } else if (_queue.value.isNotEmpty()) {
+            // La conexión despierta solo el servicio de Nuvox. El servicio conserva
+            // el reproductor y sus listeners al liberar el controlador temporal.
+            withPlaybackController(context) { controller, _ ->
+                applyWidgetAction(attachedPlayer ?: servicePlayer ?: controller, action)
             }
-            if (player.isPlaying) {
-                player.pause()
-            } else {
-                if (player.playbackState == Player.STATE_IDLE) {
-                    player.prepare()
+        }
+    }
+
+    private fun applyWidgetAction(player: Player, action: WidgetAction) {
+        ensureBound(player)
+        if (player.mediaItemCount == 0) return
+        when (action) {
+            WidgetAction.PLAY_PAUSE -> {
+                if (player.playWhenReady && player.playbackState != Player.STATE_ENDED) {
+                    player.pause()
+                    syncWidgetIfChanged()
+                    return
                 }
-                player.play()
+                if (player.playbackState == Player.STATE_ENDED) player.seekTo(0L)
             }
-            _isPlaying.value = player.isPlaying
-            syncWidgetIfChanged()
+            WidgetAction.NEXT -> {
+                if (player.hasNextMediaItem()) player.seekToNextMediaItem() else player.seekTo(0, 0L)
+            }
+            WidgetAction.PREVIOUS -> {
+                if (player.hasPreviousMediaItem()) player.seekToPreviousMediaItem() else player.seekTo(0L)
+            }
         }
-        return true
+        if (player.playbackState == Player.STATE_IDLE) player.prepare()
+        player.play()
+        syncQueueStateFromPlayer(player)
+        syncWidgetIfChanged()
     }
 
-    fun skipToNextFromWidget(context: Context): Boolean {
-        if (appContext == null) init(context)
-        val player = attachedPlayer ?: return false
-        internalScope.launch {
-            if (player.mediaItemCount == 0 && _queue.value.isNotEmpty()) {
-                pushQueueStateIntoPlayer(player)
-            }
-            if (player.hasNextMediaItem()) {
-                player.seekToNextMediaItem()
-                player.play()
-            } else if (_queue.value.isNotEmpty()) {
-                player.seekTo(0, 0L)
-                player.play()
-            }
-            syncQueueStateFromPlayer(player)
-            syncWidgetIfChanged()
-        }
-        return true
+    internal fun registerServicePlayer(player: Player) {
+        servicePlayer = player
     }
 
-    fun skipToPreviousFromWidget(context: Context): Boolean {
-        if (appContext == null) init(context)
-        val player = attachedPlayer ?: return false
-        internalScope.launch {
-            if (player.mediaItemCount == 0 && _queue.value.isNotEmpty()) {
-                pushQueueStateIntoPlayer(player)
-            }
-            if (player.hasPreviousMediaItem()) {
-                player.seekToPreviousMediaItem()
-                player.play()
-            } else {
-                player.seekTo(0L)
-                player.play()
-            }
-            syncQueueStateFromPlayer(player)
+    internal fun detachPlayer(player: Player) {
+        if (servicePlayer === player) servicePlayer = null
+        if (attachedPlayer !== player) return
+        unbind(player)
+        val service = servicePlayer
+        if (service != null) {
+            ensureBound(service)
+        } else {
+            _isPlaying.value = false
             syncWidgetIfChanged()
         }
-        return true
+    }
+
+    private fun unbind(player: Player) {
+        attachedListener?.let(player::removeListener)
+        pendingLoadingListener?.let(player::removeListener)
+        attachedListener = null
+        pendingLoadingListener = null
+        attachedPlayer = null
     }
 
     private fun ensureBound(player: Player) {
         if (attachedPlayer === player && attachedListener != null) return
-
-        attachedPlayer?.let { old -> attachedListener?.let(old::removeListener) }
+        attachedPlayer?.let(::unbind)
 
         val listener = object : Player.Listener {
             override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {

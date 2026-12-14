@@ -1,11 +1,17 @@
 package com.marco.nuvox.data
 
 import android.content.Context
+import android.content.ContentUris
+import android.content.ContentValues
 import android.content.pm.ApplicationInfo
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.util.Log
 import android.widget.Toast
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
@@ -20,7 +26,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.TimeUnit
 
 private const val DOWNLOAD_TAG = "NuvoxDownload"
 private const val ERROR_KEY = "download_error"
@@ -117,6 +125,7 @@ private fun musicDownloadRequest(
     playlistThumbnail: String?
 ) = OneTimeWorkRequestBuilder<MusicDownloadWorker>()
     .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
     .setInputData(
         Data.Builder()
             .putString("videoId", song.videoId)
@@ -142,10 +151,55 @@ internal fun logMusicDownload(context: Context, message: String) {
     }
 }
 
+internal fun publishAudioToMusicFolder(context: Context, file: File): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return true
+    val resolver = context.contentResolver
+    val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+    val relativePath = "${Environment.DIRECTORY_MUSIC}/Nuvox/"
+    return try {
+        val existing = resolver.query(
+            collection,
+            arrayOf(MediaStore.Audio.Media._ID),
+            "${MediaStore.Audio.Media.DISPLAY_NAME} = ? AND ${MediaStore.Audio.Media.RELATIVE_PATH} = ?",
+            arrayOf(file.name, relativePath),
+            null
+        )?.use { it.moveToFirst() } == true
+        if (existing) return true
+
+        val values = ContentValues().apply {
+            put(MediaStore.Audio.Media.DISPLAY_NAME, file.name)
+            put(MediaStore.Audio.Media.TITLE, file.nameWithoutExtension)
+            put(MediaStore.Audio.Media.MIME_TYPE, "audio/mp4")
+            put(MediaStore.Audio.Media.RELATIVE_PATH, relativePath)
+            put(MediaStore.Audio.Media.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(collection, values) ?: return false
+        var committed = false
+        try {
+            val output = resolver.openOutputStream(uri) ?: return false
+            output.use { stream -> file.inputStream().use { input -> input.copyTo(stream) } }
+            val publishValues = ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) }
+            committed = resolver.update(uri, publishValues, null, null) > 0
+            committed
+        } finally {
+            if (!committed) runCatching { resolver.delete(uri, null, null) }
+        }
+    } catch (error: Exception) {
+        logMusicDownload(context, "No se pudo publicar la copia de audio (${error.javaClass.simpleName})")
+        false
+    }
+}
+
 internal fun musicDownloadError(message: String): Data =
     Data.Builder().putString(ERROR_KEY, message).build()
 
 suspend fun deleteDownload(context: Context, song: DownloadedSong): Boolean {
+    if (!deletePublishedAudio(context, song)) {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+            android.widget.Toast.makeText(context, "No se pudo eliminar ${song.title}", android.widget.Toast.LENGTH_SHORT).show()
+        }
+        return false
+    }
     val deleted = DownloadsStore.deleteDownloadedFile(context, song)
     if (deleted) {
         val parent = File(song.localPath).parentFile
@@ -157,6 +211,34 @@ suspend fun deleteDownload(context: Context, song: DownloadedSong): Boolean {
     }
     return deleted
 }
+
+private suspend fun deletePublishedAudio(context: Context, song: DownloadedSong): Boolean =
+    withContext(Dispatchers.IO) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || song.isVideo) return@withContext true
+        val resolver = context.contentResolver
+        val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        val relativePath = "${Environment.DIRECTORY_MUSIC}/Nuvox/"
+        try {
+            val cursor = resolver.query(
+                collection,
+                arrayOf(MediaStore.Audio.Media._ID),
+                "${MediaStore.Audio.Media.DISPLAY_NAME} = ? AND ${MediaStore.Audio.Media.RELATIVE_PATH} = ?",
+                arrayOf(File(song.localPath).name, relativePath),
+                null
+            ) ?: return@withContext false
+            cursor.use {
+                val idColumn = it.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                while (it.moveToNext()) {
+                    val itemUri = ContentUris.withAppendedId(collection, it.getLong(idColumn))
+                    if (resolver.delete(itemUri, null, null) <= 0) return@withContext false
+                }
+            }
+            true
+        } catch (error: Exception) {
+            logMusicDownload(context, "No se pudo eliminar la copia pública de audio (${error.javaClass.simpleName})")
+            false
+        }
+    }
 
 suspend fun deletePlaylistDownloads(context: Context, playlistId: String, songs: List<DownloadedSong>) {
     songs.filter { it.playlistId == playlistId }.forEach { deleteDownload(context, it) }

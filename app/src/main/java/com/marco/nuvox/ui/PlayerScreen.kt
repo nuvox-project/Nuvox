@@ -2395,8 +2395,18 @@ private fun UpNextTabContent(
     val rowHeightPx = with(density) { 60.dp.toPx() }
     val lowerBound = queueCurrentIndex + 1
 
-    val playedIndices = remember(queueCurrentIndex) {
-        (0 until queueCurrentIndex).toList()
+    // La misma canción puede figurar varias veces. La clave de las demás se
+    // mantiene estable cuando se reordena la cola arrastrando una fila.
+    val rowKeys = remember(queueSongs) {
+        val occurrences = mutableMapOf<String, Int>()
+        queueSongs.map { song ->
+            val occurrence = occurrences.getOrDefault(song.videoId, 0)
+            occurrences[song.videoId] = occurrence + 1
+            "${song.videoId}:$occurrence"
+        }
+    }
+    val playedIndices = remember(queueCurrentIndex, queueSongs.size) {
+        (0 until queueCurrentIndex.coerceAtMost(queueSongs.size)).toList()
     }
     val upcomingIndices = remember(lowerBound, queueSongs.size) {
         (lowerBound until queueSongs.size).toList()
@@ -2467,7 +2477,7 @@ private fun UpNextTabContent(
             }
         }
 
-        items(playedIndices, key = { idx -> "played-${queueSongs[idx].videoId}" }) { idx ->
+        items(playedIndices, key = { idx -> "played-${rowKeys[idx]}" }) { idx ->
             val song = queueSongs[idx]
             Row(
                 modifier = Modifier
@@ -2572,7 +2582,7 @@ private fun UpNextTabContent(
         item { HorizontalDivider(color = Color.White.copy(alpha = 0.08f)) }
         item { Spacer(modifier = Modifier.height(4.dp)) }
 
-        items(upcomingIndices, key = { idx -> queueSongs[idx].videoId }) { index ->
+        items(upcomingIndices, key = { idx -> "upcoming-${rowKeys[idx]}" }) { index ->
             val song = queueSongs[index]
             val isDragging = draggingIndex == index
 

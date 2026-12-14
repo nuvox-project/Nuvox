@@ -49,11 +49,7 @@ object AlbumsStore {
     suspend fun saveAlbum(context: Any, album: SavedAlbum) {
         ds(context).edit { preferences ->
             val currentJson = preferences[ALBUMS_KEY] ?: "[]"
-            val currentList = try {
-                Json.decodeFromString<List<SavedAlbum>>(currentJson).toMutableList()
-            } catch (e: Exception) {
-                mutableListOf()
-            }
+            val currentList = Json.libraryListOrNull<SavedAlbum>(currentJson)?.toMutableList() ?: return@edit
 
             val alreadyExists = currentList.any { it.id == album.id }
             if (!alreadyExists) {
@@ -68,11 +64,7 @@ object AlbumsStore {
     suspend fun removeAlbum(context: Any, albumId: String) {
         ds(context).edit { preferences ->
             val currentJson = preferences[ALBUMS_KEY] ?: "[]"
-            val currentList = try {
-                Json.decodeFromString<List<SavedAlbum>>(currentJson).toMutableList()
-            } catch (e: Exception) {
-                mutableListOf()
-            }
+            val currentList = Json.libraryListOrNull<SavedAlbum>(currentJson)?.toMutableList() ?: return@edit
 
             currentList.removeAll { it.id == albumId }
 
@@ -87,11 +79,7 @@ object AlbumsStore {
         var nowSaved = false
         ds(context).edit { preferences ->
             val currentJson = preferences[ALBUMS_KEY] ?: "[]"
-            val currentList = try {
-                Json.decodeFromString<List<SavedAlbum>>(currentJson).toMutableList()
-            } catch (e: Exception) {
-                mutableListOf()
-            }
+            val currentList = Json.libraryListOrNull<SavedAlbum>(currentJson)?.toMutableList() ?: return@edit
 
             val existingIndex = currentList.indexOfFirst { it.id == album.id }
             if (existingIndex != -1) {

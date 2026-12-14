@@ -7,6 +7,7 @@ import android.widget.Toast
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
@@ -297,7 +298,7 @@ class TubePlayerController internal constructor(private val context: Context) {
         // Progreso real del reproductor para la barra y el texto de tiempo.
         scope.launch {
             while (isActive) {
-                activeVideo?.let { video ->
+                activeVideo?.takeIf { player.currentMediaItem?.mediaId == it.id }?.let { video ->
                     if (settings.sponsorBlockEnabled) updateSponsorBlock(video.id)
                     _state.update {
                         it.copy(
@@ -326,9 +327,6 @@ class TubePlayerController internal constructor(private val context: Context) {
     internal fun playShort(video: TubeVideo) {
         if (activeVideo?.id == video.id) return
         val started = SystemClock.elapsedRealtime()
-        // La resolución del siguiente stream puede tardar. Silenciá y desacoplá el Short anterior.
-        player.stop()
-        player.clearMediaItems()
         playSelected(video, 0L, "playShort", started)
     }
 
@@ -492,7 +490,16 @@ class TubePlayerController internal constructor(private val context: Context) {
         throw IOException("No se encontró el siguiente video en las páginas de la playlist")
     }
 
+    internal fun canLikePlayingVideo(id: String): Boolean =
+        activeVideo?.id == id && player.currentMediaItem?.mediaId == id &&
+            player.playerError == null && player.playbackState in listOf(Player.STATE_READY, Player.STATE_ENDED)
+
     private fun selectVideo(video: TubeVideo, startPositionMs: Long, audioOnly: Boolean) {
+        if (player.currentMediaItem?.mediaId != video.id) {
+            player.pause()
+            player.stop()
+            player.clearMediaItems()
+        }
         playbackTiming = null
         resetSponsorBlock()
         activeVideo = video
@@ -829,7 +836,11 @@ class TubePlayerController internal constructor(private val context: Context) {
                 }
             }
             // Si el video está descargado localmente, se reproduce directamente desde el archivo
-            val localPath = video.localPath
+            val localPath = video.localPath ?: withContext(Dispatchers.IO) {
+                DownloadsStore.getDownloads(context).first().firstOrNull {
+                    it.videoId == video.id && (it.isVideo || state.audioOnly) && File(it.localPath).isFile
+                }?.localPath
+            }
             if (localPath != null) {
                 val preferred = withContext(Dispatchers.IO) {
                     val audioOnly = _state.value.audioOnly
@@ -869,8 +880,7 @@ class TubePlayerController internal constructor(private val context: Context) {
                 _state.update {
                     it.copy(
                         isBuffering = false,
-                        error = "No se pudo obtener la fuente de este video. " +
-                            "Revisá tu conexión y tocá para reintentar."
+                        error = "No se encontró una fuente disponible para este video. Tocá para reintentar."
                     )
                 }
                 return@launch
@@ -989,7 +999,11 @@ class TubePlayerController internal constructor(private val context: Context) {
         startupWatchdogJob?.cancel()
         currentSourceIsProgressive = choice.progressive
         loadedQuality = _state.value.qualityHeight
-        player.setMediaSource(mediaSource, startPositionMs.coerceAtLeast(0L))
+        if (loadedSources?.isLive == true) {
+            player.setMediaSource(mediaSource)
+        } else {
+            player.setMediaSource(mediaSource, startPositionMs.coerceAtLeast(0L))
+        }
         preparePlayback(video)
         player.playWhenReady = autoPlay
 
@@ -1029,14 +1043,20 @@ class TubePlayerController internal constructor(private val context: Context) {
         choice: TubeStreamChoice,
         audioOnly: Boolean
     ): MediaSource {
-        val primary = createSource(choice.primary, video, if (audioOnly) emptyList() else sources.subtitles)
+        val mime = when (choice.primary) {
+            sources.hlsUrl -> MimeTypes.APPLICATION_M3U8
+            sources.dashUrl -> MimeTypes.APPLICATION_MPD
+            else -> null
+        }
+        val primary = createSource(choice.primary, video, if (audioOnly) emptyList() else sources.subtitles, mime)
         return choice.audio?.let { MergingMediaSource(primary, createSource(it, video)) } ?: primary
     }
 
     private fun createSource(
         url: String,
         video: TubeVideo,
-        subtitles: List<SubtitlePlaybackTrack> = emptyList()
+        subtitles: List<SubtitlePlaybackTrack> = emptyList(),
+        mime: String? = null
     ): MediaSource {
         val metadata = MediaMetadata.Builder()
             .setTitle(video.title)
@@ -1049,6 +1069,7 @@ class TubePlayerController internal constructor(private val context: Context) {
             .setUri(url)
             .setMediaMetadata(metadata)
 
+        if (mime != null) builder.setMimeType(mime)
         if (subtitles.isNotEmpty()) {
             builder.setSubtitleConfigurations(
                 subtitles.map { track ->

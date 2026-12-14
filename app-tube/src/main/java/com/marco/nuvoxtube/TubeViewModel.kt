@@ -353,10 +353,10 @@ class TubeViewModel(application: Application) : AndroidViewModel(application) {
             _activeAccountId.value = resolvedActive?.id
 
             withContext(Dispatchers.IO) {
-                prefs.mergeSubscriptions(result.subscriptions)
-                prefs.mergeLikedVideos(result.liked)
-                prefs.mergeWatchLater(result.watchLater)
-                prefs.mergeHistory(result.history)
+                result.subscriptions?.let { prefs.mergeSubscriptions(it) }
+                result.liked?.let { prefs.mergeLikedVideos(it) }
+                result.watchLater?.let { prefs.mergeWatchLater(it) }
+                result.history?.let { prefs.mergeHistory(it) }
             }
 
             _subscriptions.value = prefs.subscriptions()
@@ -364,20 +364,12 @@ class TubeViewModel(application: Application) : AndroidViewModel(application) {
             _watchLaterIds.value = prefs.watchLater().map { it.id }.toSet()
             shortsGenerator.invalidateSubscriptionDeck()
 
-            val emptyAll = result.profile == null &&
-                result.subscriptions.isEmpty() &&
-                result.liked.isEmpty() &&
-                result.watchLater.isEmpty() &&
-                result.history.isEmpty()
-
-            val summary = if (emptyAll) {
-                null
-            } else {
+            val summary = result.syncError ?: run {
                 buildList {
-                    if (result.subscriptions.isNotEmpty()) add("${result.subscriptions.size} canales")
-                    if (result.liked.isNotEmpty()) add("${result.liked.size} Me gusta")
-                    if (result.watchLater.isNotEmpty()) add("${result.watchLater.size} Ver más tarde")
-                    if (result.history.isNotEmpty()) add("${result.history.size} historial")
+                    result.subscriptions?.takeIf { it.isNotEmpty() }?.let { add("${it.size} canales") }
+                    result.liked?.takeIf { it.isNotEmpty() }?.let { add("${it.size} Me gusta") }
+                    result.watchLater?.takeIf { it.isNotEmpty() }?.let { add("${it.size} Ver más tarde") }
+                    result.history?.takeIf { it.isNotEmpty() }?.let { add("${it.size} historial") }
                 }.joinToString(" · ").ifBlank { "Cuenta sincronizada" }
             }
 
@@ -388,8 +380,8 @@ class TubeViewModel(application: Application) : AndroidViewModel(application) {
                     profile = resolvedActive?.toProfile() ?: result.profile ?: current.profile,
                     accounts = updatedAccounts,
                     activeAccountId = resolvedActive?.id,
-                    lastSyncSummary = summary ?: current.lastSyncSummary,
-                    error = if (emptyAll && !silent) "Sesión iniciada, pero YouTube no devolvió datos. Probá sincronizar de nuevo." else null
+                    lastSyncSummary = summary,
+                    error = if (silent) null else result.syncError
                 )
             }
 

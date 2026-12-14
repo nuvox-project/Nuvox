@@ -1790,9 +1790,7 @@ object YTMusicApi {
             lower.contains("yt_premiere_broadcast")
     }
 
-    private data class LiveManifestPair(val hlsUrl: String?, val dashUrl: String?)
-
-    private fun extractLiveManifestFallbackInnertube(videoId: String): LiveManifestPair? {
+    private fun extractVideoFallback(videoId: String, maxHeight: Int? = null): VideoPlaybackSources? {
         val clients = listOf(
             Triple(
                 "IOS",
@@ -1846,13 +1844,37 @@ object YTMusicApi {
                 val streamingData = json.optJSONObject("streamingData") ?: continue
                 val hls = streamingData.optString("hlsManifestUrl", "").takeIf { it.isNotBlank() }
                 val dash = streamingData.optString("dashManifestUrl", "").takeIf { it.isNotBlank() }
+                if (maxHeight != null && hls == null && dash == null &&
+                    json.optJSONObject("playabilityStatus")?.optString("status") == "OK"
+                ) {
+                    val formats = streamingData.optJSONArray("formats") ?: continue
+                    val combined = (0 until formats.length()).mapNotNull { formats.optJSONObject(it) }
+                        .filter {
+                            it.optString("mimeType").startsWith("video/mp4") &&
+                                it.optString("url").startsWith("https://") &&
+                                it.optInt("height") in 1..maxHeight &&
+                                (it.has("audioQuality") || it.optInt("audioChannels") > 0)
+                        }.maxByOrNull { it.optInt("height") }
+                    if (combined != null) {
+                        val url = combined.getString("url")
+                        return VideoPlaybackSources(
+                            progressiveUrl = url, videoOnlyUrl = null, videoOnlyHeight = null, audioUrl = null,
+                            candidates = listOf(VideoPlaybackCandidate(url, combined.optInt("height")))
+                        )
+                    }
+                }
                 if (foundHls == null && hls != null) foundHls = hls
                 if (foundDash == null && dash != null) foundDash = dash
                 if (foundHls != null) break
             } catch (_: Exception) {
             }
         }
-        return if (foundHls != null || foundDash != null) LiveManifestPair(foundHls, foundDash) else null
+        val primary = foundHls ?: foundDash ?: return null
+        return VideoPlaybackSources(
+            progressiveUrl = primary, videoOnlyUrl = null, videoOnlyHeight = null, audioUrl = primary,
+            candidates = listOfNotNull(foundHls, foundDash).map { VideoPlaybackCandidate(it, 0, isLive = true) },
+            isLive = true, hlsUrl = foundHls, dashUrl = foundDash
+        )
     }
 
     suspend fun getVideoSources(videoId: String, maxHeight: Int = 720): VideoPlaybackSources? =
@@ -1898,12 +1920,14 @@ object YTMusicApi {
                     ).maxByOrNull { it.averageBitrate }
 
             val fallbackLiveManifests = if (isLive && rawHlsUrl == null && rawDashUrl == null) {
-                extractLiveManifestFallbackInnertube(videoId)
+                extractVideoFallback(videoId)
             } else null
             val hlsUrl = rawHlsUrl ?: fallbackLiveManifests?.hlsUrl
             val dashUrl = rawDashUrl ?: fallbackLiveManifests?.dashUrl
 
-            if (progressive == null && adaptiveStreams.isEmpty() && hlsUrl == null && dashUrl == null) return null
+            if (progressive == null && adaptiveStreams.isEmpty() && hlsUrl == null && dashUrl == null) {
+                return if (isLive) null else extractVideoFallback(videoId, maxHeight)
+            }
 
             // Subtítulos WebVTT: Media3 los descarga y los muestra al activarlos
             // desde el botón de subtítulos.
@@ -1980,26 +2004,11 @@ object YTMusicApi {
                 hlsUrl = hlsUrl,
                 dashUrl = dashUrl
             )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             PlatformLog.e("NuvoxVideo", "Fallo extrayendo video: ${e.message}", e)
-            val fallback = extractLiveManifestFallbackInnertube(videoId)
-            if (fallback != null) {
-                val primary = fallback.hlsUrl ?: fallback.dashUrl
-                return VideoPlaybackSources(
-                    progressiveUrl = primary,
-                    videoOnlyUrl = null,
-                    videoOnlyHeight = null,
-                    audioUrl = primary,
-                    candidates = buildList {
-                        fallback.hlsUrl?.let { add(VideoPlaybackCandidate(it, 0, isLive = true)) }
-                        fallback.dashUrl?.let { add(VideoPlaybackCandidate(it, 0, isLive = true)) }
-                    },
-                    isLive = true,
-                    hlsUrl = fallback.hlsUrl,
-                    dashUrl = fallback.dashUrl
-                )
-            }
-            null
+            extractVideoFallback(videoId, maxHeight)
         }
     }
 
