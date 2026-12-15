@@ -8,8 +8,9 @@
 
 [![Sitio Web](https://img.shields.io/badge/Sitio%20Web-GitHub%20Pages-1db954?style=for-the-badge&logo=githubpages&logoColor=white)](https://nuvox-project.github.io/Nuvox/)
 [![Licencia GPL-3.0](https://img.shields.io/github/license/nuvox-project/Nuvox?style=for-the-badge&color=2ecc71)](LICENSE)
-[![Último Release](https://img.shields.io/github/v/release/nuvox-project/Nuvox?style=for-the-badge&color=1db954&label=Release)](https://github.com/nuvox-project/Nuvox/releases/latest)
-[![Descargas](https://img.shields.io/github/downloads/nuvox-project/Nuvox/total?style=for-the-badge&color=3498db&label=Descargas)](https://github.com/nuvox-project/Nuvox/releases)
+[![Nuvox Android](https://img.shields.io/github/v/release/nuvox-project/Nuvox-Android?style=for-the-badge&color=1db954&label=Android)](https://github.com/nuvox-project/Nuvox-Android/releases/latest)
+[![Nuvox Tube](https://img.shields.io/github/v/release/nuvox-project/Nuvox-Tube?style=for-the-badge&color=3498db&label=Tube)](https://github.com/nuvox-project/Nuvox-Tube/releases/latest)
+[![Nuvox Desktop](https://img.shields.io/github/v/release/nuvox-project/Nuvox-Desktop?style=for-the-badge&color=5167cc&label=Desktop)](https://github.com/nuvox-project/Nuvox-Desktop/releases/latest)
 [![Cafecito](https://img.shields.io/badge/Apoyar-Cafecito-00A8E8?style=for-the-badge)](https://cafecito.app/nuvoxproject)
 [![Ko-fi](https://img.shields.io/badge/Support-Ko--fi-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/nuvoxproject)
 
@@ -27,9 +28,9 @@ Nuvox reúne **tres aplicaciones** que comparten un núcleo común en Kotlin (`:
 
 | Aplicación | Módulo | Versión actual | Plataforma | Enfoque | Descarga |
 | :--- | :---: | :---: | :---: | :--- | :---: |
-| **Nuvox Android** | `:app` | `v3.0.8` | Android | Música, podcasts, audiolibros, letras sincronizadas y modo karaoke | [APK](https://github.com/nuvox-project/Nuvox/releases/latest) |
-| **Nuvox Tube** | `:app-tube` | `v1.1.0` | Android | Cliente de video con Media3, SponsorBlock, Shorts y multi-cuenta | [APK](https://github.com/nuvox-project/Nuvox/releases/tag/tube-v1.1.0) |
-| **Nuvox Desktop** | `:desktop` | `v2.1.0` | Windows x64 | Cliente de escritorio nativo (Compose Multiplatform + libmpv) | [MSI](https://github.com/nuvox-project/Nuvox/releases/download/desktop-v2.1.0/Nuvox-2.1.0.msi) |
+| **Nuvox Android** | `:app` | `v3.0.8` | Android | Música, podcasts, audiolibros, letras sincronizadas y modo karaoke | [APK](https://github.com/nuvox-project/Nuvox-Android/releases/latest) |
+| **Nuvox Tube** | `:app-tube` | `v1.1.0` | Android | Cliente de video con Media3, SponsorBlock, Shorts y multi-cuenta | [APK](https://github.com/nuvox-project/Nuvox-Tube/releases/tag/tube-v1.1.0) |
+| **Nuvox Desktop** | `:desktop` | `v2.1.0` | Windows x64 | Cliente de escritorio nativo (Compose Multiplatform + libmpv) | [MSI](https://github.com/nuvox-project/Nuvox-Desktop/releases/tag/desktop-v2.1.0) |
 
 ---
 
@@ -87,11 +88,13 @@ Mantener Nuvox actualizado garantiza compatibilidad con los cambios de YouTube, 
 
 ## Descarga e instalación
 
-Todas las versiones oficiales se publican en [**GitHub Releases**](https://github.com/nuvox-project/Nuvox/releases) y en nuestra [**página oficial**](https://nuvox-project.github.io/Nuvox/):
+La [**página oficial**](https://nuvox-project.github.io/Nuvox/) reúne las descargas de las tres aplicaciones. También podés elegir el instalador en **Assets** del canal que corresponda.
 
-- **Nuvox Android (`.apk`):** disponible en [**Última versión**](https://github.com/nuvox-project/Nuvox/releases/latest) dentro de **Assets**.
-- **Nuvox Tube (`.apk`):** disponible en los releases con etiqueta `tube-v*` ([`tube-v1.1.0`](https://github.com/nuvox-project/Nuvox/releases/tag/tube-v1.1.0)).
-- **Nuvox Desktop (`.msi`):** instalador para Windows x64 disponible en los releases `desktop-v*` ([`Nuvox-2.1.0.msi`](https://github.com/nuvox-project/Nuvox/releases/download/desktop-v2.1.0/Nuvox-2.1.0.msi)).
+- [Nuvox Android](https://github.com/nuvox-project/Nuvox-Android/releases) · APK de música
+- [Nuvox Tube](https://github.com/nuvox-project/Nuvox-Tube/releases) · APK de video
+- [Nuvox Desktop](https://github.com/nuvox-project/Nuvox-Desktop/releases) · MSI para Windows x64
+
+Si ya usás Nuvox, el cambio de canal no requiere reinstalar. Este repositorio conserva el código, el [historial anterior de publicaciones](https://github.com/nuvox-project/Nuvox/releases) y el [manifiesto de actualizaciones](version.json). Consultá la [guía de publicación](scripts/PUBLICACIONES.md) para preparar una nueva versión.
 
 > En Android, habilitá *"Instalar aplicaciones desconocidas"* si tu navegador o gestor de archivos lo solicita.
 

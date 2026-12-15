@@ -23,7 +23,7 @@ import androidx.core.graphics.drawable.toBitmap
 import com.marco.nuvox.NuvoxProjectLinks
 
 @Composable
-internal fun NuvoxAboutContent(versionName: String, modifier: Modifier = Modifier) {
+internal fun NuvoxAboutContent(versionName: String, releasesUrl: String, modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val appInfo = context.applicationInfo
     val packageManager = context.packageManager
@@ -49,7 +49,7 @@ internal fun NuvoxAboutContent(versionName: String, modifier: Modifier = Modifie
             modifier = Modifier.fillMaxWidth()
         ) { Text("Repositorio en GitHub") }
         FilledTonalButton(
-            onClick = { uriHandler.openUri(NuvoxProjectLinks.RELEASES) },
+            onClick = { uriHandler.openUri(releasesUrl) },
             modifier = Modifier.fillMaxWidth()
         ) { Text("Releases") }
     }

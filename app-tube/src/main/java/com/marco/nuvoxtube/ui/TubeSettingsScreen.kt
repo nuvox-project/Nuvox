@@ -36,6 +36,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.marco.nuvox.NuvoxProjectLinks
 import com.marco.nuvox.data.UpdatePlatform
 import com.marco.nuvox.ui.CheckForUpdates
 import com.marco.nuvox.ui.NuvoxAboutContent
@@ -125,6 +126,7 @@ internal fun TubeSettingsScreen(
                 Section("Acerca de")
                 NuvoxAboutContent(
                     BuildConfig.VERSION_NAME,
+                    NuvoxProjectLinks.TUBE_RELEASES,
                     Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 20.dp)
                 )
                 CheckForUpdates(

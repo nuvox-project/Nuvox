@@ -500,7 +500,7 @@ internal fun DesktopSettings(
                                 Spacer(Modifier.width(6.dp))
                                 Icon(Icons.Filled.OpenInNew, null, Modifier.size(16.dp))
                             }
-                            FilledTonalButton(onClick = { uriHandler.openUri(NuvoxProjectLinks.RELEASES) }) {
+                            FilledTonalButton(onClick = { uriHandler.openUri(NuvoxProjectLinks.DESKTOP_RELEASES) }) {
                                 Text("Releases")
                             }
                         }

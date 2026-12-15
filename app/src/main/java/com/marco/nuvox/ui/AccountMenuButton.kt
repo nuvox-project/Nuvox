@@ -483,7 +483,7 @@ fun NuvoxAboutBottomSheet(onDismiss: () -> Unit) {
                 .padding(bottom = 28.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            NuvoxAboutContent(versionName)
+            NuvoxAboutContent(versionName, NuvoxProjectLinks.ANDROID_RELEASES)
 
             Spacer(modifier = Modifier.height(18.dp))
 

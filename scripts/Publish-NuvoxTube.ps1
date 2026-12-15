@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [Parameter(Mandatory)]
     [string]$Keystore,
@@ -95,6 +95,6 @@ Copy-Item -LiteralPath $apk -Destination $asset
 Get-FileHash -LiteralPath $asset -Algorithm SHA256
 
 if ($Upload) {
-    & $gh release upload "tube-v$version" $asset --repo nuvox-project/Nuvox
+    & $gh release upload "tube-v$version" $asset --repo nuvox-project/Nuvox-Tube
     if ($LASTEXITCODE -ne 0) { throw 'No se pudo subir el APK. Revisá que la release exista y que el archivo no esté ya publicado.' }
 }

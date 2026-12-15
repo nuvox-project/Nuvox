@@ -133,9 +133,9 @@
     <h1>Tu música y videos, <span>sin anuncios</span>.</h1>
     <p>Cliente open-source de YouTube, YouTube Music, Podcasts y Audiolibros para Android y Windows. Rápido, privado y sin rastreadores.</p>
     <div class="cta-group">
-      <a id="btn-android" class="btn btn-primary" href="https://github.com/nuvox-project/Nuvox/releases" target="_blank">Descargar Nuvox Android</a>
-      <a id="btn-tube" class="btn btn-secondary" href="https://github.com/nuvox-project/Nuvox/releases" target="_blank">Nuvox Tube (APK)</a>
-      <a id="btn-desktop" class="btn btn-secondary" href="https://github.com/nuvox-project/Nuvox/releases/download/desktop-v2.1.0/Nuvox-2.1.0.msi" target="_blank">Nuvox Desktop (Windows)</a>
+      <a id="btn-android" class="btn btn-primary" href="https://github.com/nuvox-project/Nuvox-Android/releases/latest" target="_blank">Descargar Nuvox Android</a>
+      <a id="btn-tube" class="btn btn-secondary" href="https://github.com/nuvox-project/Nuvox-Tube/releases/latest" target="_blank">Nuvox Tube (APK)</a>
+      <a id="btn-desktop" class="btn btn-secondary" href="https://github.com/nuvox-project/Nuvox-Desktop/releases/latest" target="_blank">Nuvox Desktop (Windows)</a>
     </div>
     <img class="hero-img" src="banner-hero.png" alt="Nuvox en Windows y Android" />
   </section>
@@ -144,17 +144,17 @@
     <h2>Tres apps, un mismo ecosistema</h2>
     <div class="grid">
       <div class="card">
-        <span id="badge-android" class="badge">Android · v3.0.8</span>
+        <span id="badge-android" class="badge">Android · APK</span>
         <h3>Nuvox Android</h3>
         <p>Música, podcasts, audiolibros, letras sincronizadas con modo karaoke, descargas offline y reproducción en segundo plano.</p>
       </div>
       <div class="card">
-        <span id="badge-tube" class="badge">Android · v1.1.0</span>
+        <span id="badge-tube" class="badge">Android · APK</span>
         <h3>Nuvox Tube</h3>
         <p>Cliente de video con Media3, SponsorBlock integrado, modo solo audio, soporte multi-cuenta cifrado y feed de Shorts inteligente.</p>
       </div>
       <div class="card">
-        <span id="badge-desktop" class="badge">Windows x64 · v2.1.0</span>
+        <span id="badge-desktop" class="badge">Windows x64 · MSI</span>
         <h3>Nuvox Desktop</h3>
         <p>Aplicación nativa en Compose Multiplatform + libmpv con música, cola inteligente, sección Tube en 2 columnas e instalador MSI.</p>
       </div>
@@ -194,60 +194,28 @@
 
 <script>
   async function actualizarDescargas() {
-    const repo = 'nuvox-project/Nuvox';
-    const url = `https://api.github.com/repos/${repo}/releases?per_page=30`;
-
+    // Las instalaciones existentes y la web comparten el mismo manifiesto.
+    const url = 'https://raw.githubusercontent.com/nuvox-project/Nuvox/main/version.json';
+    const canales = [
+      { key: 'android', id: 'android', app: 'Android', os: 'Android', tag: 'v', ext: 'apk' },
+      { key: 'nuvoxtube', id: 'tube', app: 'Tube', os: 'Android', tag: 'tube-v', ext: 'apk' },
+      { key: 'desktop', id: 'desktop', app: 'Desktop', os: 'Windows x64', tag: 'desktop-v', ext: 'msi' }
+    ];
     try {
       const response = await fetch(url);
       if (!response.ok) return;
-      const releases = await response.json();
-
-      let android = null;
-      let tube = null;
-      let desktop = null;
-
-      const limpiarVersion = (tag) => {
-        const match = tag.match(/v?\d+\.\d+(\.\d+)?/i);
-        return match ? (match[0].startsWith('v') ? match[0] : `v${match[0]}`) : tag;
-      };
-
-      for (const release of releases) {
-        if (release.draft) continue;
-
-        for (const asset of release.assets) {
-          const name = asset.name.toLowerCase();
-
-          if (!desktop && (name.endsWith('.msi') || name.endsWith('.exe'))) {
-            desktop = { url: asset.browser_download_url, version: limpiarVersion(release.tag_name) };
-          } else if (!tube && name.includes('tube') && name.endsWith('.apk')) {
-            tube = { url: asset.browser_download_url, version: limpiarVersion(release.tag_name) };
-          } else if (!android && !name.includes('tube') && name.endsWith('.apk')) {
-            android = { url: asset.browser_download_url, version: limpiarVersion(release.tag_name) };
-          }
-        }
-
-        if (android && tube && desktop) break;
-      }
-
-      if (android) {
-        const btn = document.getElementById('btn-android');
-        btn.href = android.url;
-        btn.title = `Descargar Nuvox Android (${android.version})`;
-        document.getElementById('badge-android').textContent = `Android · ${android.version}`;
-      }
-
-      if (tube) {
-        const btn = document.getElementById('btn-tube');
-        btn.href = tube.url;
-        btn.title = `Descargar Nuvox Tube (${tube.version})`;
-        document.getElementById('badge-tube').textContent = `Android · ${tube.version}`;
-      }
-
-      if (desktop) {
-        const btn = document.getElementById('btn-desktop');
-        btn.href = desktop.url;
-        btn.title = `Descargar Nuvox Desktop (${desktop.version})`;
-        document.getElementById('badge-desktop').textContent = `Windows x64 · ${desktop.version}`;
+      const versiones = await response.json();
+      for (const { key, id, app, os, tag, ext } of canales) {
+        const { latestVersion, downloadUrl } = versiones[key] || {};
+        if (typeof latestVersion !== 'string' || !/^\d+\.\d+\.\d+$/.test(latestVersion)) continue;
+        const base = `https://github.com/nuvox-project/Nuvox-${app}/releases/download/${tag}${latestVersion}/`;
+        if (typeof downloadUrl !== 'string' || !downloadUrl.startsWith(base)) continue;
+        const nombre = downloadUrl.slice(base.length);
+        if (!/^[\w.-]+$/.test(nombre) || !nombre.endsWith(`.${ext}`)) continue;
+        const btn = document.getElementById(`btn-${id}`);
+        btn.href = downloadUrl;
+        btn.title = `Descargar Nuvox ${app} (v${latestVersion})`;
+        document.getElementById(`badge-${id}`).textContent = `${os} · v${latestVersion}`;
       }
     } catch (error) {
       console.error('No se pudieron cargar las descargas automáticas:', error);

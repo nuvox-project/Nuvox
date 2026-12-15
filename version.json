@@ -1,17 +1,20 @@
 {
   "android": {
     "latestVersion": "3.0.8",
-    "releaseUrl": "https://github.com/nuvox-project/Nuvox/releases/latest",
+    "releaseUrl": "https://github.com/nuvox-project/Nuvox-Android/releases/latest",
+    "downloadUrl": "https://github.com/nuvox-project/Nuvox-Android/releases/download/v3.0.8/Nuvox-Android-release.apk",
     "changelog": "Corrección del reproductor superpuesto, carga de portadas en música local y limpieza visual en Tu biblioteca."
   },
   "desktop": {
     "latestVersion": "2.1.0",
-    "releaseUrl": "https://github.com/nuvox-project/Nuvox/releases/download/desktop-v2.1.0/Nuvox-2.1.0.msi",
+    "releaseUrl": "https://github.com/nuvox-project/Nuvox-Desktop/releases/tag/desktop-v2.1.0",
+    "downloadUrl": "https://github.com/nuvox-project/Nuvox-Desktop/releases/download/desktop-v2.1.0/Nuvox-2.1.0.msi",
     "changelog": "Barra superior personalizada oscura, corrección en transmisiones en vivo (HLS/DASH y reconexión), pantalla completa sin bordes, feed de Inicio actualizado y botón de recarga MD3 en Shorts."
   },
   "nuvoxtube": {
     "latestVersion": "1.1.0",
-    "releaseUrl": "https://github.com/nuvox-project/Nuvox/releases/tag/tube-v1.1.0",
+    "releaseUrl": "https://github.com/nuvox-project/Nuvox-Tube/releases/tag/tube-v1.1.0",
+    "downloadUrl": "https://github.com/nuvox-project/Nuvox-Tube/releases/download/tube-v1.1.0/app-tube-release.apk",
     "changelog": "Soporte multi-cuenta con sesiones cifradas y cambio rápido de perfil, nuevo feed de Shorts con mezcla inteligente (suscripciones + descubrimiento), sin creadores repetidos y carga paginada."
   }
 }
