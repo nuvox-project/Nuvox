@@ -3,6 +3,7 @@ package com.marco.nuvox.data
 import com.marco.nuvox.util.PlatformLog
 import com.marco.nuvox.util.SynchronizedCache
 import com.marco.nuvox.player.AudioQuality
+import com.marco.nuvoxtube.YouTubeSearchApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -250,8 +251,8 @@ data class MixedSearchItem(
 )
 
 object YTMusicApi {
-    private const val MAX_PLAYLIST_PAGES = 20
-    private const val MAX_PLAYLIST_TRACKS = 2_000
+    internal const val MAX_PLAYLIST_PAGES = 500
+    internal const val MAX_PLAYLIST_TRACKS = 50_000
 
     private const val SEARCH_URL = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false"
     private const val BROWSE_URL = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false"
@@ -1086,6 +1087,55 @@ object YTMusicApi {
                         else -> 0
                     }
                 }
+            } else if (kind == SearchKind.SONG) {
+                val songCandidates = rows.filter { it.kind == SearchKind.SONG || it.kind == SearchKind.VIDEO }
+                val relevantMusicResults = rankByRelevance(cleanQuery, songCandidates) {
+                    "${it.title} • ${it.subtitle}"
+                }.filter {
+                    relevanceScore(cleanQuery, searchTokens(cleanQuery), it.title, it.subtitle) >= 50
+                }
+                if (relevantMusicResults.isNotEmpty() || !update.complete) {
+                    relevantMusicResults
+                } else {
+                    // El buscador de Canciones de YouTube Music omite algunos videos musicales y
+                    // subidas que sí aparecen en la búsqueda general usada por Nuvox Tube.
+                    val videoResults = try {
+                        withContext(Dispatchers.IO) { YouTubeSearchApi.searchVideos(cleanQuery, limit = 30) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                    videoResults.asSequence()
+                        .filter { !it.isLiveStream && it.id.isNotBlank() }
+                        .mapNotNull { video ->
+                            val subtitle = "Canción • ${video.channel}"
+                            if (relevanceScore(cleanQuery, searchTokens(cleanQuery), video.title, subtitle) < 70) {
+                                return@mapNotNull null
+                            }
+                            val song = SearchResult(
+                                videoId = video.id,
+                                title = video.title,
+                                artist = video.channel,
+                                duration = video.durationSeconds,
+                                thumbnail = video.thumbnail,
+                                views = video.views,
+                                durationText = video.durationText,
+                                publishedTime = video.published
+                            )
+                            MixedSearchItem(
+                                kind = SearchKind.SONG,
+                                id = video.id,
+                                title = video.title,
+                                subtitle = subtitle,
+                                thumbnail = video.thumbnail,
+                                song = song
+                            )
+                        }
+                        .distinctBy { it.id }
+                        .take(MAX_MIXED_RESULTS)
+                        .toList()
+                }
             } else {
                 rankByRelevance(cleanQuery, rows.filter { it.kind == kind }) { "${it.title} • ${it.subtitle}" }
             }
@@ -1394,9 +1444,12 @@ object YTMusicApi {
     private data class CachedAudioUrl(val url: String, val expiresAtEpochSec: Long)
 
     private data class AudioCacheKey(val videoId: String, val quality: AudioQuality, val attempt: Int, val country: String)
-    private val audioUrlCache = SynchronizedCache<AudioCacheKey, CachedAudioUrl>()
+    private val audioUrlCache = SynchronizedCache<AudioCacheKey, CachedAudioUrl>(maxEntries = 256)
 
-    fun clearAudioUrlCache() = audioUrlCache.clear()
+    fun clearAudioUrlCache() {
+        audioUrlCache.clear()
+        rejectedAudioAttempts.clear()
+    }
 
     private fun extractExpireEpoch(url: String): Long? {
         return try {
@@ -1427,9 +1480,14 @@ object YTMusicApi {
         return notDubbed.ifEmpty { valid }
     }
 
+    private const val MAX_TRACKED_REJECTED_VIDEOS = 256
     private val rejectedAudioAttempts = ConcurrentHashMap<String, Int>()
 
     fun reportAudioUrlRejected(videoId: String): Int {
+        if (videoId.isBlank()) return 0
+        if (rejectedAudioAttempts.size >= MAX_TRACKED_REJECTED_VIDEOS && !rejectedAudioAttempts.containsKey(videoId)) {
+            rejectedAudioAttempts.keys.firstOrNull()?.let { rejectedAudioAttempts.remove(it) }
+        }
         val rechazos = rejectedAudioAttempts.merge(videoId, 1) { a, b -> a + b } ?: 1
         AudioQuality.entries.forEach { audioUrlCache.invalidate(AudioCacheKey(videoId, it, rechazos - 1, catalogCountry)) }
         PlatformLog.w(
@@ -1437,6 +1495,14 @@ object YTMusicApi {
             "URL rechazada para videoId=$videoId (rechazos=$rechazos): la proxima extraccion elige otro stream"
         )
         return rechazos
+    }
+
+    fun clearRejectedAudioAttempts(videoId: String? = null) {
+        if (videoId == null) {
+            rejectedAudioAttempts.clear()
+        } else if (videoId.isNotBlank()) {
+            rejectedAudioAttempts.remove(videoId)
+        }
     }
 
     private fun urlParam(url: String?, name: String): String? =
@@ -1467,7 +1533,19 @@ object YTMusicApi {
         entry?.url
     }
 
-    private fun extractAudioUrlFromNewPipe(videoId: String, skip: Int, quality: AudioQuality): String? {
+    suspend fun getDownloadAudioUrl(videoId: String, extraSkip: Int = 0): String? = withContext(Dispatchers.IO) {
+        val attempt = (rejectedAudioAttempts[videoId] ?: 0) + extraSkip.coerceAtLeast(0)
+        OkHttpDownloaderImpl.cancellableExtraction {
+            extractAudioUrlFromNewPipe(videoId, attempt, AudioQuality.HIGH, forDownload = true)
+        }?.takeIf { it.isNotBlank() }
+    }
+
+    private fun extractAudioUrlFromNewPipe(
+        videoId: String,
+        skip: Int,
+        quality: AudioQuality,
+        forDownload: Boolean = false
+    ): String? {
         val tInicio = System.currentTimeMillis()
         try {
             val youtube = NewPipe.getService(0)
@@ -1476,6 +1554,10 @@ object YTMusicApi {
 
             val streamType = runCatching { extractor.streamType }.getOrNull()
             if (streamType == StreamType.LIVE_STREAM || streamType == StreamType.AUDIO_LIVE_STREAM) {
+                if (forDownload) {
+                    PlatformLog.w("NuvoxAudio", "Stream en vivo omitido para descarga directa ($videoId)")
+                    return null
+                }
                 val liveManifest = runCatching { extractor.hlsUrl }.getOrNull()?.takeIf { it.isNotBlank() }
                     ?: runCatching { extractor.dashMpdUrl }.getOrNull()?.takeIf { it.isNotBlank() }
                 if (liveManifest != null) {
@@ -1484,15 +1566,18 @@ object YTMusicApi {
                 }
             }
 
-            // Nivel 1: Pistas de solo audio de NewPipe
+            // Nivel 1: Pistas de solo audio de NewPipe (en descargas priorizamos M4A por compatibilidad)
             val allAudio = extractor.audioStreams.orEmpty()
-            val candidatos = preferOriginalAudio(allAudio).sortedByDescending { quality.rank(it.averageBitrate) }
+            val candidatos = preferOriginalAudio(allAudio).sortedWith(
+                compareByDescending<AudioStream> { forDownload && it.format == MediaFormat.M4A }
+                    .thenByDescending { quality.rank(it.averageBitrate) }
+            )
             val mejorAudio = pickAudioStream(candidatos, skip)
             val audioUrl = mejorAudio?.content?.takeIf { it.isNotBlank() }
             if (audioUrl != null) {
                 PlatformLog.d(
                     "NuvoxAudio",
-                    "Nivel 1 (NewPipe Audio) OK (${System.currentTimeMillis() - tInicio} ms), bitrate=${mejorAudio.averageBitrate}"
+                    "Nivel 1 (NewPipe Audio) OK (${System.currentTimeMillis() - tInicio} ms), bitrate=${mejorAudio.averageBitrate}, format=${mejorAudio.format}"
                 )
                 return audioUrl
             }
@@ -1515,10 +1600,15 @@ object YTMusicApi {
 
         // Nivel 3 y 4: Innertube Multi-Cliente + Piped/Invidious Fallback
         PlatformLog.d("NuvoxAudio", "Ejecutando Nivel 3 (Innertube Multi-Cliente) para $videoId (skip=$skip)...")
-        return extractAudioUrlFallbackInnertube(videoId, skip, quality)
+        return extractAudioUrlFallbackInnertube(videoId, skip, quality, forDownload = forDownload)
     }
 
-    private fun extractAudioUrlFallbackInnertube(videoId: String, skip: Int, quality: AudioQuality): String? {
+    private fun extractAudioUrlFallbackInnertube(
+        videoId: String,
+        skip: Int,
+        quality: AudioQuality,
+        forDownload: Boolean = false
+    ): String? {
         data class InnertubeClient(
             val name: String,
             val version: String,
@@ -1622,6 +1712,7 @@ object YTMusicApi {
                 }
                 val isLiveContent = json.optJSONObject("videoDetails")?.optBoolean("isLiveContent") == true
                 if (isLiveContent) {
+                    if (forDownload) return null
                     val liveManifest = streamingData.optString("hlsManifestUrl", "").takeIf { it.isNotBlank() }
                         ?: streamingData.optString("dashManifestUrl", "").takeIf { it.isNotBlank() }
                     if (liveManifest != null) {
@@ -1694,7 +1785,8 @@ object YTMusicApi {
                     val s = audioStreams.optJSONObject(i) ?: continue
                     val u = s.optString("url", "").takeIf { it.isNotBlank() } ?: continue
                     val br = s.optInt("bitrate", 0)
-                    val rank = quality.rank(br / 1_000)
+                    val m4aBonus = if (forDownload && s.optString("mimeType", "").contains("mp4", ignoreCase = true)) 100_000 else 0
+                    val rank = quality.rank(br / 1_000) + m4aBonus
                     if (bestPipedUrl == null || rank > bestRank) {
                         bestRank = rank
                         bestPipedUrl = u
@@ -2117,7 +2209,8 @@ object YTMusicApi {
     internal suspend fun getAlbumOrPlaylistDetails(
         browseId: String,
         fallbackArtist: String,
-        throwOnFailure: Boolean
+        throwOnFailure: Boolean,
+        onProgress: ((loadedCount: Int, totalCount: Int?) -> Unit)? = null
     ): AlbumOrPlaylistDetails =
         withContext(Dispatchers.IO) {
             val tracks = mutableListOf<SearchResult>()
@@ -2152,9 +2245,17 @@ object YTMusicApi {
                         val cleanFallbackArtist = sanitizeFallbackArtist(fallbackArtist, header?.creatorName)
 
                         val playlistShelf = findPlaylistShelf(root)
+                        val reportedTotal = header?.trackCountText?.let { text ->
+                            Regex("""\d[\d.,\s]*""").find(text)?.value
+                                ?.filter { it.isDigit() }
+                                ?.toIntOrNull()
+                        }
                         if (playlistShelf != null) {
                             val (songs, incomplete) = collectPlaylistTracks(
-                                playlistShelf, cleanFallbackArtist, fallbackThumbnail
+                                playlistShelf,
+                                cleanFallbackArtist,
+                                fallbackThumbnail,
+                                onProgress = { loaded -> onProgress?.invoke(loaded, reportedTotal) }
                             ) { token -> fetchPlaylistContinuation(token) }
                             tracks.addAll(songs)
                             paginationIncomplete = incomplete
@@ -2163,7 +2264,9 @@ object YTMusicApi {
                             findAllObjectsByKey(root, "musicShelfRenderer", shelves)
                             val contents = shelves.mapNotNull { it.optJSONArray("contents") }
                                 .firstOrNull { it.length() > 0 }
-                            tracks.addAll(parsePlaylistTracks(contents, cleanFallbackArtist, fallbackThumbnail))
+                            val parsed = parsePlaylistTracks(contents, cleanFallbackArtist, fallbackThumbnail)
+                            tracks.addAll(parsed)
+                            onProgress?.invoke(tracks.size, reportedTotal ?: tracks.size)
                         }
                     }
                 }
@@ -2307,26 +2410,35 @@ object YTMusicApi {
         initialShelf: JSONObject,
         fallbackArtist: String,
         fallbackThumbnail: String,
+        maxPages: Int = MAX_PLAYLIST_PAGES,
+        maxTracks: Int = MAX_PLAYLIST_TRACKS,
+        onProgress: ((loadedCount: Int) -> Unit)? = null,
         fetchPage: suspend (String) -> JSONObject?
     ): Pair<List<SearchResult>, Boolean> {
         val seenTokens = mutableSetOf<String>()
         val tracks = linkedMapOf<String, SearchResult>()
         var shelf = initialShelf
-        repeat(MAX_PLAYLIST_PAGES) { page ->
+        var page = 0
+        while (page < maxPages) {
             coroutineContext.ensureActive()
             val contents = shelf.optJSONArray("contents") ?: shelf.optJSONArray("continuationItems")
             for (track in parsePlaylistTracks(contents, fallbackArtist, fallbackThumbnail)) {
                 if (track.videoId in tracks) continue
-                if (tracks.size == MAX_PLAYLIST_TRACKS) return tracks.values.toList() to true
+                if (tracks.size == maxTracks) {
+                    onProgress?.invoke(tracks.size)
+                    return tracks.values.toList() to true
+                }
                 tracks[track.videoId] = track
             }
+            onProgress?.invoke(tracks.size)
             val token = extractPlaylistContinuationToken(shelf, contents)
                 ?: return tracks.values.toList() to false
-            if (page == MAX_PLAYLIST_PAGES - 1 || tracks.size == MAX_PLAYLIST_TRACKS || !seenTokens.add(token)) {
+            if (page == maxPages - 1 || tracks.size == maxTracks || !seenTokens.add(token)) {
                 return tracks.values.toList() to true
             }
             val response = fetchPage(token) ?: return tracks.values.toList() to true
             shelf = playlistContinuationShelf(response) ?: return tracks.values.toList() to true
+            page++
         }
         return tracks.values.toList() to true
     }

@@ -63,7 +63,9 @@ fun AddToPlaylistDialog(
     var newPlaylistName by remember(defaultNewPlaylistName) {
         mutableStateOf(
             defaultNewPlaylistName?.takeIf { it.isNotBlank() }
-                ?: songs.firstOrNull()?.title?.let { "Mix: $it" }.orEmpty()
+                ?: songs.firstOrNull()?.let { song ->
+                    if (songs.size == 1) song.title else "Mix: ${song.title}"
+                }.orEmpty()
         )
     }
 
@@ -73,7 +75,7 @@ fun AddToPlaylistDialog(
         containerColor = Color(0xFF1A1A1A),
         title = {
             Text(
-                text = if (songs.size > 1) "Guardar ${songs.size} canciones en playlist" else "Agregar a playlist",
+                text = if (songs.size > 1) "Guardar ${songs.size} canciones en playlist" else "Guardar en playlist",
                 color = Color.White,
                 fontWeight = FontWeight.Bold,
                 fontSize = 18.sp

@@ -36,13 +36,9 @@ object SimilarSongsEngine {
         seed: SearchResult,
         useHistory: Boolean = true
     ): List<SearchResult> {
-        val limit = 22
-        val primary = generate(context, seed, limit = limit, useHistory = useHistory)
-        if (primary.size >= 10) return primary
-
-        val extra = YTMusicApi.searchSongs("${seed.artist} exitos")
-            .filter { it.videoId != seed.videoId }
-        return (primary + extra).distinctBy { it.videoId }.take(limit)
+        // No completar un mix corto con una búsqueda genérica de "éxitos" del artista:
+        // puede devolver resultados ajenos al contenido semilla y degradar la playlist.
+        return generate(context, seed, limit = 22, useHistory = useHistory)
     }
 
     suspend fun generate(

@@ -46,6 +46,21 @@ internal class TubeSettings(context: Context) {
         get() = prefs.getBoolean("pause_history", false)
         set(value) { prefs.edit().putBoolean("pause_history", value).apply() }
 
+    var hasSeenWelcomeCover: Boolean
+        get() = prefs.getBoolean("has_seen_welcome_cover", false)
+        set(value) { prefs.edit().putBoolean("has_seen_welcome_cover", value).apply() }
+
+    var showWelcomeOnStartup: Boolean
+        get() = prefs.getBoolean("show_welcome_on_startup", false)
+        set(value) { prefs.edit().putBoolean("show_welcome_on_startup", value).apply() }
+
+    fun updateWelcomeCover(hasSeen: Boolean, showOnStartup: Boolean) {
+        prefs.edit()
+            .putBoolean("has_seen_welcome_cover", hasSeen)
+            .putBoolean("show_welcome_on_startup", showOnStartup)
+            .apply()
+    }
+
     fun downloadAudioOnly(playbackAudioOnly: Boolean): Boolean = when (downloadMode) {
         DownloadMode.FOLLOW_PLAYBACK -> playbackAudioOnly
         DownloadMode.AUDIO -> true

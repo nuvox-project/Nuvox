@@ -8,34 +8,27 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Responsable ÚNICAMENTE de persistir el estado de la cola a disco (SRP:
- * antes esto vivía mezclado en PlaybackQueue, que además decidía cuándo
- * disparar cada escritura).
+ * Responsable ÚNICAMENTE de persistir el estado de la cola a disco (SRP).
  *
- * PROBLEMA QUE RESUELVE: PlaybackQueue.persistQueueToDisk() lanzaba una
- * corrutina nueva en cada mutación (moveItem, removeAt, insertNext, cada
- * onTimelineChanged del Player...). Sin serialización, dos de esas
- * corrutinas pueden ejecutar QueueStore.save() en paralelo y pisarse la
- * escritura del mismo archivo a mitad de camino. Arrastrar una canción en
- * la UI (onMoveItem se dispara por cada fila que cruza el dedo) podía
- * disparar decenas de escrituras en un segundo.
- *
- * SOLUCIÓN: un único consumidor escribe siempre secuencialmente, alimentado
- * por un Channel de capacidad 1 en modo CONFLATED — si llegan pedidos más
- * rápido de lo que se puede escribir, el canal se queda solo con el más
- * reciente en vez de encolarlos todos. Un debounce corto además coalesce
- * ráfagas de cambios (ej. todo un gesto de reordenamiento) en una sola
- * escritura real a disco.
- *
- * `context: Any`: en Android se pasa el Context de la aplicación; en PC, la
- * carpeta de datos (ver NuvoxDataStores).
+ * - Serializa escrituras mediante un único consumidor sobre un Channel CONFLATED
+ *   con debounce para coalescer ráfagas de cambios (reordenamientos, skips rápidos).
+ * - Separa cambios de cursor/modos (currentIndex, shuffle, repeat) de cambios
+ *   estructurales en la lista de canciones: avanzar una canción en una cola de
+ *   2.000 pistas actualiza solo las claves livianas sin re-serializar las 2.000 entradas.
  */
 class QueuePersistenceManager(
     private val context: Any,
     scope: CoroutineScope,
-    private val debounceMillis: Long = 300L
+    private val debounceMillis: Long = 300L,
+    private val fullWriter: suspend (List<SearchResult>, Int, Boolean, RepeatMode) -> Unit = { queue, index, shuffle, repeat ->
+        QueueStore.save(context, queue, index, shuffle, repeat)
+    },
+    private val cursorWriter: suspend (List<SearchResult>, Int, Boolean, RepeatMode) -> Unit = { queue, index, shuffle, repeat ->
+        QueueStore.saveCursor(context, index, shuffle, repeat, fallbackQueue = queue)
+    }
 ) {
     private data class Snapshot(
         val queue: List<SearchResult>,
@@ -46,41 +39,65 @@ class QueuePersistenceManager(
 
     private val mailbox = Channel<Snapshot>(capacity = Channel.CONFLATED)
 
+    @Volatile
+    private var lastPersistedQueue: List<SearchResult>? = null
+
+    internal val fullWriteCount = AtomicInteger(0)
+    internal val cursorWriteCount = AtomicInteger(0)
+
     init {
         scope.launch(Dispatchers.IO) {
             for (snapshot in mailbox) {
-                delay(debounceMillis)
+                if (debounceMillis > 0L) {
+                    delay(debounceMillis)
+                }
                 writeToDisk(latestPending(snapshot))
             }
         }
     }
 
-    // Con capacity = CONFLATED solo puede haber, a lo sumo, un pedido más
-    // esperando después del que ya sacamos del canal — lo consumimos acá
-    // para no escribir una snapshot vieja si llegó una más nueva durante
-    // el debounce.
     private fun latestPending(initial: Snapshot): Snapshot =
         mailbox.tryReceive().getOrNull() ?: initial
 
+    /**
+     * Registra la lista recién restaurada de disco como base conocida para que el
+     * primer avance de pista posterior al arranque tampoco reescriba todo el JSON.
+     */
+    fun seedRestoredQueue(queue: List<SearchResult>) {
+        lastPersistedQueue = queue
+    }
+
     private suspend fun writeToDisk(snapshot: Snapshot) {
         try {
-            QueueStore.save(
-                context = context,
-                queue = snapshot.queue,
-                currentIndex = snapshot.currentIndex,
-                shuffleEnabled = snapshot.shuffleEnabled,
-                repeatMode = snapshot.repeatMode
-            )
+            val previousQueue = lastPersistedQueue
+            val sameQueue = previousQueue != null &&
+                (previousQueue === snapshot.queue || previousQueue == snapshot.queue)
+            if (sameQueue) {
+                cursorWriter(
+                    snapshot.queue,
+                    snapshot.currentIndex,
+                    snapshot.shuffleEnabled,
+                    snapshot.repeatMode
+                )
+                cursorWriteCount.incrementAndGet()
+            } else {
+                fullWriter(
+                    snapshot.queue,
+                    snapshot.currentIndex,
+                    snapshot.shuffleEnabled,
+                    snapshot.repeatMode
+                )
+                lastPersistedQueue = snapshot.queue
+                fullWriteCount.incrementAndGet()
+            }
         } catch (e: Exception) {
             PlatformLog.e("NuvoxPlayback", "No se pudo persistir la cola: ${e.message}")
         }
     }
 
     /**
-     * No suspende y no bloquea al llamador: se puede invocar desde
-     * cualquier hilo/callback (incluido el hilo principal en cada
-     * onTimelineChanged) sin costo. `trySend` sobre un canal CONFLATED
-     * simplemente reemplaza el pedido pendiente si había uno.
+     * No suspende y no bloquea al llamador: se puede invocar desde cualquier
+     * hilo o callback del Player.
      */
     fun requestSave(
         queue: List<SearchResult>,

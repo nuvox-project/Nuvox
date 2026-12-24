@@ -41,12 +41,14 @@ import java.io.IOException
 object PlaybackQueue {
 
     const val NUVOX_URI_SCHEME = "nuvox"
-    private const val NUVOX_URI_AUTHORITY = "resolve"
+    internal const val NUVOX_RESOLVE_AUTHORITY = "resolve"
+    private const val NUVOX_URI_AUTHORITY = NUVOX_RESOLVE_AUTHORITY
 
     private const val EXTRA_DURATION = "nuvox.duration"
     private const val EXTRA_DURATION_TEXT = "nuvox.durationText"
     private const val EXTRA_PUBLISHED_TIME = "nuvox.publishedTime"
     private const val EXTRA_VIEWS = "nuvox.views"
+    private const val EXTRA_IS_EXPLICIT = "nuvox.isExplicit"
 
     private const val AUDIO_RESOLUTION_TIMEOUT_MS = 12_000L
 
@@ -208,7 +210,11 @@ object PlaybackQueue {
                         _repeatMode.value = restored.repeatMode
                         if (_sourcePlaylist.value == null) _sourcePlaylist.value = source
                     }
-                    if (hadDuplicates) requestPersist()
+                    if (hadDuplicates) {
+                        requestPersist()
+                    } else if (::persistence.isInitialized) {
+                        persistence.seedRestoredQueue(dedupedQueue)
+                    }
                     if (player != null) {
                         player.shuffleModeEnabled = restored.shuffleEnabled
                         player.repeatMode = toExoRepeatMode(restored.repeatMode)
@@ -328,7 +334,11 @@ object PlaybackQueue {
     }
 
     internal fun registerServicePlayer(player: Player) {
+        val previous = servicePlayer
         servicePlayer = player
+        if (previous != null && attachedPlayer === previous && attachedPlayer !== player) {
+            ensureBound(player)
+        }
     }
 
     internal fun detachPlayer(player: Player) {
@@ -363,7 +373,7 @@ object PlaybackQueue {
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                syncQueueStateFromPlayer(player)
+                syncCurrentIndexOrQueueFromPlayer(player, mediaItem)
                 if (mediaItem != null && mediaItem.mediaId != lastNotifiedMediaId) {
                     lastNotifiedMediaId = mediaItem.mediaId
                     onSongBecameCurrent(toSearchResult(mediaItem), internalScope)
@@ -378,7 +388,7 @@ object PlaybackQueue {
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) {
-                    errorPolicy.onPlaybackReady()
+                    errorPolicy.onPlaybackReady(player.currentMediaItem?.mediaId)
                 }
                 syncWidgetIfChanged()
             }
@@ -403,7 +413,12 @@ object PlaybackQueue {
         if (player.mediaItemCount == 0 && _queue.value.isNotEmpty()) {
             pushQueueStateIntoPlayer(player)
         } else if (player.mediaItemCount > 0) {
-            syncQueueStateFromPlayer(player)
+            syncCurrentIndexOrQueueFromPlayer(player, player.currentMediaItem)
+            val currentItem = player.currentMediaItem
+            if (currentItem != null && currentItem.mediaId != lastNotifiedMediaId) {
+                lastNotifiedMediaId = currentItem.mediaId
+                onSongBecameCurrent(toSearchResult(currentItem), internalScope)
+            }
         }
         syncWidgetIfChanged()
     }
@@ -415,6 +430,32 @@ object PlaybackQueue {
         val startIndex = _currentIndex.value.coerceIn(0, items.size - 1)
         player.setMediaItems(items, startIndex, 0L)
         player.prepare()
+    }
+
+    private fun syncCurrentIndexOrQueueFromPlayer(player: Player, currentItem: MediaItem?) {
+        val count = player.mediaItemCount
+        if (count == 0) return
+        val index = player.currentMediaItemIndex.coerceIn(0, count - 1)
+        var indexOnlyChanged = false
+        var needsFullSync = false
+        synchronized(queueMutationLock) {
+            val knownQueue = _queue.value
+            if (knownQueue.size == count &&
+                (currentItem == null || knownQueue.getOrNull(index)?.videoId == currentItem.mediaId)
+            ) {
+                if (index != _currentIndex.value) {
+                    _currentIndex.value = index
+                    indexOnlyChanged = true
+                }
+            } else {
+                needsFullSync = true
+            }
+        }
+        if (needsFullSync) {
+            syncQueueStateFromPlayer(player)
+        } else if (indexOnlyChanged) {
+            requestPersist()
+        }
     }
 
     private fun syncQueueStateFromPlayer(player: Player) {
@@ -698,7 +739,7 @@ object PlaybackQueue {
         return true
     }
 
-    private fun buildMediaItem(song: SearchResult, uri: Uri = playbackUri(song.videoId)): MediaItem {
+    internal fun buildMediaItem(song: SearchResult, uri: Uri = playbackUri(song.videoId)): MediaItem {
         val metadata = MediaMetadata.Builder()
             .setTitle(song.title)
             .setArtist(song.artist)
@@ -708,17 +749,24 @@ object PlaybackQueue {
                 putString(EXTRA_DURATION_TEXT, song.durationText)
                 putString(EXTRA_PUBLISHED_TIME, song.publishedTime)
                 putString(EXTRA_VIEWS, song.views)
+                putBoolean(EXTRA_IS_EXPLICIT, song.isExplicit)
             })
             .build()
 
         return MediaItem.Builder()
             .setMediaId(song.videoId)
-            .setUri(uri)
+            .setUri(if (PreviewFlacSource.enabled && uri.scheme == NUVOX_URI_SCHEME &&
+                uri.authority == NUVOX_RESOLVE_AUTHORITY && uri.query == null
+            ) uri.buildUpon()
+                .appendQueryParameter("title", song.title)
+                .appendQueryParameter("artist", song.artist)
+                .appendQueryParameter("duration", song.duration.toString())
+                .build() else uri)
             .setMediaMetadata(metadata)
             .build()
     }
 
-    private fun toSearchResult(item: MediaItem): SearchResult {
+    internal fun toSearchResult(item: MediaItem): SearchResult {
         val md = item.mediaMetadata
         val extras = md.extras
         return SearchResult(
@@ -729,21 +777,63 @@ object PlaybackQueue {
             duration = extras?.getInt(EXTRA_DURATION) ?: 0,
             durationText = extras?.getString(EXTRA_DURATION_TEXT) ?: "",
             publishedTime = extras?.getString(EXTRA_PUBLISHED_TIME) ?: "",
-            views = extras?.getString(EXTRA_VIEWS) ?: ""
+            views = extras?.getString(EXTRA_VIEWS) ?: "",
+            isExplicit = extras?.getBoolean(EXTRA_IS_EXPLICIT, false) ?: false
         )
     }
 
     internal fun playbackUri(videoId: String): Uri = deviceAudioUri(videoId)
         ?: Uri.Builder().scheme(NUVOX_URI_SCHEME).authority(NUVOX_URI_AUTHORITY).appendPath(videoId).build()
 
+    internal fun findDownloadedOrDeviceUri(
+        ctx: Context,
+        videoId: String,
+        cleanupMissingDownload: Boolean = true
+    ): Uri? {
+        deviceAudioUri(videoId)?.let { return it }
+        return runBlocking(Dispatchers.IO) {
+            val downloads = DownloadsStore.getDownloads(ctx).first()
+            val downloadedSong = downloads.find { it.videoId == videoId && !it.isVideo }
+                ?: downloads.find { it.videoId == videoId }
+            if (downloadedSong != null) {
+                val localFile = File(downloadedSong.localPath)
+                if (localFile.exists()) {
+                    Uri.fromFile(localFile)
+                } else {
+                    if (cleanupMissingDownload) {
+                        DownloadsStore.removeDownload(ctx, videoId)
+                    }
+                    null
+                }
+            } else {
+                null
+            }
+        }
+    }
+
+    internal fun currentStreamingQuality(ctx: Context): AudioQuality {
+        val network = ctx.getSystemService(ConnectivityManager::class.java)
+        val capabilities = network?.getNetworkCapabilities(network.activeNetwork)
+        val unmetered = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true
+        val setting = if (unmetered) AppSettings.wifiStreamingQuality else AppSettings.mobileStreamingQuality
+        return AudioQuality.valueOf(setting.name)
+    }
+
+    internal fun resolveRemoteStreamUri(videoId: String, quality: AudioQuality): Uri {
+        val resolved = runBlocking(Dispatchers.IO) {
+            withTimeoutOrNull(AUDIO_RESOLUTION_TIMEOUT_MS) {
+                YTMusicApi.getAudioUrl(videoId, quality)
+            }
+        } ?: throw IOException("No se pudo resolver audio para videoId=$videoId (timeout o sin resultado)")
+        return Uri.parse(resolved)
+    }
+
     internal fun resolveStreamUri(videoId: String): Uri {
         // Las colas de versiones anteriores pueden tener la URI local envuelta en nuvox://resolve.
         deviceAudioUri(videoId)?.let { return it }
         val ctx = appContext ?: throw IOException("PlaybackQueue no inicializado (falta llamar a init())")
-        val resolved = runBlocking(Dispatchers.IO) {
-            withTimeoutOrNull(AUDIO_RESOLUTION_TIMEOUT_MS) { resolveAudioUrl(ctx, videoId) }
-        } ?: throw IOException("No se pudo resolver audio para videoId=$videoId (timeout o sin resultado)")
-        return Uri.parse(resolved)
+        findDownloadedOrDeviceUri(ctx, videoId)?.let { return it }
+        return resolveRemoteStreamUri(videoId, currentStreamingQuality(ctx))
     }
 
     private suspend fun resolveAudioUrl(ctx: Context, videoId: String, cleanupMissingDownload: Boolean = true): String? {
@@ -759,11 +849,7 @@ object PlaybackQueue {
             }
         }
 
-        val network = ctx.getSystemService(ConnectivityManager::class.java)
-        val capabilities = network?.getNetworkCapabilities(network.activeNetwork)
-        val unmetered = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true
-        val setting = if (unmetered) AppSettings.wifiStreamingQuality else AppSettings.mobileStreamingQuality
-        return YTMusicApi.getAudioUrl(videoId, AudioQuality.valueOf(setting.name))
+        return YTMusicApi.getAudioUrl(videoId, currentStreamingQuality(ctx))
     }
 
     private fun onSongBecameCurrent(song: SearchResult, scope: CoroutineScope) {

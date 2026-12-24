@@ -24,6 +24,8 @@ internal interface MpvApi : Library {
     fun mpv_command_async(handle: Pointer, id: Long, args: StringArray): Int
     fun mpv_abort_async_command(handle: Pointer, id: Long)
     fun mpv_get_property(handle: Pointer, name: String, format: Int, value: Pointer): Int
+    fun mpv_get_property_string(handle: Pointer, name: String): Pointer?
+    fun mpv_free(data: Pointer?)
     fun mpv_set_property(handle: Pointer, name: String, format: Int, value: Pointer): Int
     fun mpv_wait_event(handle: Pointer, timeout: Double): Pointer
     fun mpv_error_string(error: Int): String
@@ -54,7 +56,20 @@ internal class MpvPlayer(
         val height: Int?,
         val seekable: Boolean = true,
         val partiallySeekable: Boolean = false,
-        val isLive: Boolean = false
+        val isLive: Boolean = false,
+        val sampledAtNanos: Long = System.nanoTime(),
+        val audioCodecName: String? = null,
+        val audioFormat: String? = null,
+        val audioSampleRateHz: Int? = null,
+        val audioChannels: String? = null,
+        val audioChannelCount: Int? = null,
+        val audioBitrateBps: Long? = null,
+        val currentAo: String? = null,
+        val audioDevice: String? = null,
+        val audioDeviceLabel: String? = null,
+        val audioOutFormat: String? = null,
+        val audioOutSampleRateHz: Int? = null,
+        val audioOutChannels: String? = null
     )
     data class PlaybackPoll(val event: Event?, val status: Status? = null)
 
@@ -70,6 +85,9 @@ internal class MpvPlayer(
     private var sequence = 0L
     private var loadingEntry = false
     private var lastSponsorTargetMs: Long? = null
+    private var lastAudioFilter: String? = null
+    private var cachedAudioDeviceId: String? = null
+    private var cachedAudioDeviceLabel: String? = null
 
     init {
         try {
@@ -142,7 +160,8 @@ internal class MpvPlayer(
         ready: Boolean = false,
         segments: List<SponsorSegment> = emptyList(),
         sponsorBlockEnabled: Boolean = false,
-        measureHeight: Boolean = false
+        measureHeight: Boolean = false,
+        measureAudioTelemetry: Boolean = false
     ): PlaybackPoll = withContext(pollDispatcher) {
         synchronized(this@MpvPlayer) {
             // The UI can cancel this poll while replacing or closing the stream.
@@ -152,6 +171,7 @@ internal class MpvPlayer(
                 return@synchronized PlaybackPoll(event)
             }
             val position = positionMs()
+            val sampledAt = System.nanoTime()
             val duration = durationMs()
             val paused = isPaused()
             val buffering = isBuffering()
@@ -165,6 +185,18 @@ internal class MpvPlayer(
                     if (target != null) seek(target)
                 }
             }
+            val audioCodecName = if (measureAudioTelemetry) getString("audio-codec-name") else null
+            val audioFormat = if (measureAudioTelemetry) getString("audio-params/format") else null
+            val audioSampleRateHz = if (measureAudioTelemetry) getLong("audio-params/samplerate")?.toInt()?.takeIf { it > 0 } else null
+            val audioChannels = if (measureAudioTelemetry) getString("audio-params/channels") else null
+            val audioChannelCount = if (measureAudioTelemetry) getLong("audio-params/channel-count")?.toInt()?.takeIf { it > 0 } else null
+            val audioBitrateBps = if (measureAudioTelemetry) getDoubleOrNull("audio-bitrate")?.toLong()?.takeIf { it > 0L } else null
+            val currentAo = if (measureAudioTelemetry) getString("current-ao") else null
+            val audioDevice = if (measureAudioTelemetry) getString("audio-device") else null
+            val audioDeviceLabel = if (measureAudioTelemetry) resolveAudioDeviceLabel(audioDevice) else null
+            val audioOutFormat = if (measureAudioTelemetry) getString("audio-out-params/format") else null
+            val audioOutSampleRateHz = if (measureAudioTelemetry) getLong("audio-out-params/samplerate")?.toInt()?.takeIf { it > 0 } else null
+            val audioOutChannels = if (measureAudioTelemetry) getString("audio-out-params/channels") else null
             PlaybackPoll(
                 event,
                 Status(
@@ -175,7 +207,20 @@ internal class MpvPlayer(
                     height = if (measureHeight) videoHeight() else null,
                     seekable = seekable,
                     partiallySeekable = partiallySeekable,
-                    isLive = isLive
+                    isLive = isLive,
+                    sampledAtNanos = sampledAt,
+                    audioCodecName = audioCodecName,
+                    audioFormat = audioFormat,
+                    audioSampleRateHz = audioSampleRateHz,
+                    audioChannels = audioChannels,
+                    audioChannelCount = audioChannelCount,
+                    audioBitrateBps = audioBitrateBps,
+                    currentAo = currentAo,
+                    audioDevice = audioDevice,
+                    audioDeviceLabel = audioDeviceLabel,
+                    audioOutFormat = audioOutFormat,
+                    audioOutSampleRateHz = audioOutSampleRateHz,
+                    audioOutChannels = audioOutChannels
                 )
             )
         }
@@ -249,7 +294,12 @@ internal class MpvPlayer(
     @Synchronized
     fun addSubtitles(url: String) { commandAsync(0, "sub-add", url, "select") }
     @Synchronized
-    fun setEqualizer(filter: String): Boolean = command("af", "set", filter) >= 0
+    fun setEqualizer(filter: String): Boolean {
+        if (filter == lastAudioFilter) return true
+        val ok = command("af", "set", filter) >= 0
+        if (ok) lastAudioFilter = filter
+        return ok
+    }
 
     @Synchronized
     fun stop() {
@@ -281,6 +331,55 @@ internal class MpvPlayer(
 
     private fun getDouble(name: String): Double = Memory(8).use {
         if (!closed && api.mpv_get_property(handle, name, FORMAT_DOUBLE, it) >= 0) it.getDouble(0) else 0.0
+    }
+
+    private fun getDoubleOrNull(name: String): Double? = Memory(8).use {
+        if (!closed && api.mpv_get_property(handle, name, FORMAT_DOUBLE, it) >= 0) it.getDouble(0) else null
+    }
+
+    private fun getLong(name: String): Long? = Memory(8).use {
+        if (!closed && api.mpv_get_property(handle, name, FORMAT_INT64, it) >= 0) it.getLong(0) else null
+    }
+
+    private fun getString(name: String): String? {
+        if (closed) return null
+        val ptr = api.mpv_get_property_string(handle, name) ?: return null
+        return try {
+            ptr.getString(0, "UTF-8")?.takeIf { it.isNotBlank() }
+        } finally {
+            api.mpv_free(ptr)
+        }
+    }
+
+    private fun resolveAudioDeviceLabel(deviceId: String?): String? {
+        if (deviceId.isNullOrBlank()) return null
+        if (deviceId == cachedAudioDeviceId && cachedAudioDeviceLabel != null) {
+            return cachedAudioDeviceLabel
+        }
+        val listJson = getString("audio-device-list")
+        val resolved = if (listJson != null) {
+            runCatching {
+                val arr = org.json.JSONArray(listJson)
+                var match: String? = null
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    if (item.optString("name") == deviceId) {
+                        match = item.optString("description").takeIf { it.isNotBlank() }
+                        break
+                    }
+                }
+                match
+            }.getOrNull()
+        } else {
+            null
+        }
+        val label = resolved ?: when (deviceId.lowercase()) {
+            "auto" -> "Dispositivo predeterminado del sistema"
+            else -> deviceId
+        }
+        cachedAudioDeviceId = deviceId
+        cachedAudioDeviceLabel = label
+        return label
     }
 
     private fun getFlag(name: String): Boolean = Memory(4).use {

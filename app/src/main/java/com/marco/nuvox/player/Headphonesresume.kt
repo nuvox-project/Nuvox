@@ -32,7 +32,7 @@ private val HEADPHONE_TYPES: Set<Int> = buildSet {
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class HeadphonesResumeController(
     context: Context,
-    private val player: ExoPlayer,
+    private var player: ExoPlayer,
 ) {
     private val audioManager =
         context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -71,6 +71,13 @@ class HeadphonesResumeController(
             deviceCallback,
             Handler(Looper.getMainLooper())
         )
+    }
+
+    fun updatePlayer(nextPlayer: ExoPlayer) {
+        if (player === nextPlayer) return
+        player.removeListener(playerListener)
+        player = nextPlayer
+        player.addListener(playerListener)
     }
 
     fun release() {

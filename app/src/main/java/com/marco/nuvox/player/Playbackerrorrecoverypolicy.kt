@@ -6,51 +6,86 @@ import com.marco.nuvox.data.YTMusicApi
 
 /**
  * Política de recuperación ante errores de reproducción, separada de
- * PlaybackQueue (SRP: PlaybackQueue ya no decide "qué hacer" ante un error,
- * solo notifica que pasó) y expuesta como interfaz (OCP: se puede cambiar
- * la estrategia — reintentar antes de descartar, backoff exponencial,
- * avisar a analytics, etc. — sin tocar PlaybackQueue ni el binder del
- * Player).
+ * PlaybackQueue (SRP) y expuesta como interfaz (OCP).
  */
 interface PlaybackErrorRecoveryPolicy {
     fun onError(player: Player, failedIndex: Int, error: PlaybackException? = null)
-    fun onPlaybackReady()
+    fun onPlaybackReady(currentMediaId: String? = null)
 }
 
 /**
- * Estrategia actual de Nuvox:
- *  1. Si el error es un estado HTTP malo (403, 404, 410...: URL de audio
- *     rechazada), reintenta la MISMA canción hasta maxUrlRetries veces
- *     pidiendo otro stream a YTMusicApi (handoff 59). No se saca de la cola.
- *  2. Si no, o si ya se reintentó, saca la canción rota de la cola y sigue
- *     con la siguiente, hasta un tope de intentos consecutivos.
+ * Estrategia de recuperación de Nuvox:
+ *  1. Ante un rechazo de stream o fallo recuperable del recurso (HTTP 403/404/410,
+ *     timeout de CDN, rango inválido o contenedor malformado), reintenta la MISMA
+ *     canción hasta [maxUrlRetries] veces pidiendo otro stream a YTMusicApi,
+ *     respetando si el usuario dejó el reproductor en pausa (playWhenReady).
+ *  2. Al lograr STATE_READY, limpia tanto los reintentos locales como el contador
+ *     de rechazos de esa pista en YTMusicApi para no degradar futuras reproducciones.
+ *  3. Si los reintentos se agotan, salta el ítem roto hasta [maxConsecutiveSkips]
+ *     veces seguidas, manteniendo el estado playWhenReady previo.
  */
 class SkipBrokenItemPolicy(
     private val maxConsecutiveSkips: Int = 3,
-    private val maxUrlRetries: Int = 2
+    private val maxUrlRetries: Int = 2,
+    private val onStreamRejected: (String) -> Unit = { YTMusicApi.reportAudioUrlRejected(it) },
+    private val onStreamRecovered: (String) -> Unit = { YTMusicApi.clearRejectedAudioAttempts(it) },
+    private val onCacheInvalidated: (String) -> Unit = { AudioDiskCache.evictVideo(it) }
 ) : PlaybackErrorRecoveryPolicy {
     private var consecutiveErrors = 0
-    private val urlRetries = mutableMapOf<String, Int>()
+    private val urlRetries = LinkedHashMap<String, Int>()
 
-    override fun onPlaybackReady() {
+    companion object {
+        private const val MAX_TRACKED_RETRIES = 64
+
+        internal fun isStreamSwitchableError(errorCode: Int): Boolean = when (errorCode) {
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+            PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
+            PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED -> true
+            else -> false
+        }
+    }
+
+    override fun onPlaybackReady(currentMediaId: String?) {
         consecutiveErrors = 0
         urlRetries.clear()
+        if (!currentMediaId.isNullOrBlank()) {
+            onStreamRecovered(currentMediaId)
+        }
     }
 
     override fun onError(player: Player, failedIndex: Int, error: PlaybackException?) {
-        if (error != null &&
-            error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS &&
-            failedIndex in 0 until player.mediaItemCount
-        ) {
+        onErrorCode(player, failedIndex, error?.errorCode, error?.errorCodeName.orEmpty())
+    }
+
+    internal fun onErrorCode(
+        player: Player,
+        failedIndex: Int,
+        errorCode: Int?,
+        errorCodeName: String = ""
+    ) {
+        if (failedIndex !in 0 until player.mediaItemCount) return
+
+        if (errorCode != null && isStreamSwitchableError(errorCode)) {
             val id = player.getMediaItemAt(failedIndex).mediaId
             val intentos = urlRetries[id] ?: 0
             if (id.isNotEmpty() && intentos < maxUrlRetries) {
+                if (urlRetries.size >= MAX_TRACKED_RETRIES && !urlRetries.containsKey(id)) {
+                    val eldest = urlRetries.entries.iterator().next().key
+                    urlRetries.remove(eldest)
+                }
                 urlRetries[id] = intentos + 1
-                android.util.Log.w(
-                    "NuvoxPlayback",
-                    "HTTP rechazado para id=$id: reintento ${intentos + 1}/$maxUrlRetries con otro stream"
-                )
-                YTMusicApi.reportAudioUrlRejected(id)
+                runCatching {
+                    android.util.Log.w(
+                        "NuvoxPlayback",
+                        "Stream falló ($errorCodeName) para id=$id: reintento ${intentos + 1}/$maxUrlRetries"
+                    )
+                }
+                onCacheInvalidated(id)
+                onStreamRejected(id)
                 player.prepare()
                 return
             }
@@ -58,19 +93,21 @@ class SkipBrokenItemPolicy(
 
         consecutiveErrors++
         if (consecutiveErrors > maxConsecutiveSkips) {
-            android.util.Log.e(
-                "NuvoxPlayback",
-                "Se alcanzó el máximo de $maxConsecutiveSkips intentos de auto-skip, se abandona"
-            )
+            runCatching {
+                android.util.Log.e(
+                    "NuvoxPlayback",
+                    "Se alcanzó el máximo de $maxConsecutiveSkips intentos de auto-skip, se abandona"
+                )
+            }
             return
         }
         if (player.mediaItemCount <= 1) return
-        if (failedIndex !in 0 until player.mediaItemCount) return
 
-        // Si era la canción que sonaba, el Player pasa solo a la que quedó
-        // en su lugar tras remover el ítem roto.
+        val shouldContinuePlaying = player.playWhenReady
         player.removeMediaItem(failedIndex)
         player.prepare()
-        player.play()
+        if (shouldContinuePlaying) {
+            player.play()
+        }
     }
 }

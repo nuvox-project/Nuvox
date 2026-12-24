@@ -57,6 +57,7 @@ import com.marco.nuvox.data.RecentsStore
 import com.marco.nuvox.data.SearchRecentsStore
 import com.marco.nuvox.data.YTMusicApi
 import com.marco.nuvox.data.formatBytes
+import com.marco.nuvox.player.AudioDiskCache
 import com.marco.nuvox.player.EqualizerSettingsSection
 import com.marco.nuvox.player.SleepTimer
 import kotlinx.coroutines.Dispatchers
@@ -279,6 +280,9 @@ fun SettingsScreen(
     onSleepTimerClick: () -> Unit
 ) {
     val context = LocalContext.current
+    var jamendoId by remember { mutableStateOf(com.marco.nuvox.player.PreviewFlacSource.clientId(context)) }
+    var jamendoStatus by remember { mutableStateOf<String?>(null) }
+    var checkingJamendo by remember { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
     AppSettings.init(context)
 
@@ -296,6 +300,7 @@ fun SettingsScreen(
     var resolvedPhotoUrl by remember { mutableStateOf(YTMusicApi.getProfilePhotoUrl()) }
 
     var cacheBytes by remember { mutableStateOf<Long?>(null) }
+    var audioCacheBytes by remember { mutableStateOf<Long?>(null) }
     var cacheRefresh by remember { mutableIntStateOf(0) }
     var confirmClear by remember { mutableStateOf<ClearTarget?>(null) }
     var showLyricsModels by remember { mutableStateOf(false) }
@@ -398,8 +403,12 @@ fun SettingsScreen(
         }
     }
 
-    LaunchedEffect(cacheRefresh) {
-        cacheBytes = withContext(Dispatchers.IO) { CacheTools.sizeBytes(context) }
+    LaunchedEffect(cacheRefresh, AppSettings.audioCacheMaxMb) {
+        val (total, audioUsed) = withContext(Dispatchers.IO) {
+            CacheTools.sizeBytes(context) to AudioDiskCache.usedBytes(context)
+        }
+        cacheBytes = total
+        audioCacheBytes = audioUsed
     }
 
     val versionName = remember {
@@ -686,8 +695,8 @@ fun SettingsScreen(
                                 SettingsDivider()
                                 SettingsChoiceRow(
                                     icon = Icons.Rounded.SwapHoriz,
-                                    title = "Fundido entre canciones",
-                                    subtitle = "Baja el volumen al final y lo sube al comenzar el tema siguiente",
+                                    title = "Fundido entre canciones (Crossfade)",
+                                    subtitle = "Superpone suavemente el final de una canción con el inicio de la siguiente",
                                     options = listOf(
                                         0 to "Desactivado",
                                         2 to "2 s",
@@ -733,6 +742,40 @@ fun SettingsScreen(
                             }
 
                             SettingsSectionTitle("Controles Inteligentes")
+                            if (com.marco.nuvox.player.PreviewFlacSource.enabled) {
+                                SettingsGroupCard {
+                                    OutlinedTextField(
+                                        value = jamendoId,
+                                        onValueChange = { jamendoId = it; jamendoStatus = null },
+                                        enabled = !checkingJamendo,
+                                        singleLine = true,
+                                        label = { Text("Client ID de Jamendo") },
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+                                    )
+                                    TextButton(
+                                        enabled = !checkingJamendo,
+                                        onClick = {
+                                            val id = jamendoId
+                                            com.marco.nuvox.player.PreviewFlacSource.saveClientId(context, id)
+                                            checkingJamendo = true
+                                            coroutineScope.launch {
+                                                try {
+                                                    jamendoStatus = withContext(Dispatchers.IO) {
+                                                        com.marco.nuvox.player.PreviewFlacSource.connectionStatus(id)
+                                                    }
+                                                } finally {
+                                                    checkingJamendo = false
+                                                }
+                                            }
+                                        }
+                                    ) {
+                                        Text(if (checkingJamendo) "Comprobando…" else "Guardar y comprobar")
+                                    }
+                                    jamendoStatus?.let { status ->
+                                        Text(status, modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp))
+                                    }
+                                }
+                            }
                             SettingsGroupCard {
                                 SettingsSwitchRow(
                                     icon = Icons.Rounded.Headphones,
@@ -949,6 +992,25 @@ fun SettingsScreen(
 
                             SettingsSectionTitle("Almacenamiento Local")
                             SettingsGroupCard {
+                                val audioUsedLabel = audioCacheBytes?.let { formatBytes(it) } ?: "0 B"
+                                val audioCacheSubtitle = if (AppSettings.audioCacheMaxMb <= 0) {
+                                    "Desactivada: las canciones online siempre se leen directo de la red"
+                                } else {
+                                    "Reproduce al instante temas ya escuchados sin gastar datos (usado: $audioUsedLabel)"
+                                }
+                                SettingsChoiceRow(
+                                    icon = Icons.Rounded.GraphicEq,
+                                    title = "Caché inteligente de audio",
+                                    subtitle = audioCacheSubtitle,
+                                    options = AppSettings.AUDIO_CACHE_OPTIONS_MB,
+                                    selected = AppSettings.audioCacheMaxMb,
+                                    accent = accent,
+                                    onSelect = {
+                                        AppSettings.updateAudioCacheMaxMb(it)
+                                        cacheRefresh++
+                                    }
+                                )
+                                SettingsDivider()
                                 val cacheLabel = cacheBytes?.let { formatBytes(it) } ?: "Calculando..."
                                 SettingsRow(
                                     icon = Icons.Rounded.Storage,
@@ -1032,6 +1094,17 @@ fun SettingsScreen(
 
                         SettingsCategory.HELP_ABOUT -> {
                             SettingsGroupCard {
+                                SettingsRow(
+                                    icon = Icons.Rounded.AutoAwesome,
+                                    title = "Ver portada de presentación",
+                                    subtitle = "Muestra la bienvenida de Nuvox y la opción de inicio",
+                                    accent = accent,
+                                    onClick = {
+                                        AppSettings.requestWelcomeCover()
+                                        onBackClick()
+                                    }
+                                )
+                                SettingsDivider()
                                 SettingsRow(
                                     icon = Icons.Rounded.AutoAwesome,
                                     title = "Repetir guía interactiva (Pop-ups)",

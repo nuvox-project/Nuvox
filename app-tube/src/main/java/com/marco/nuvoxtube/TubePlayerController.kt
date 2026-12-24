@@ -845,7 +845,9 @@ class TubePlayerController internal constructor(private val context: Context) {
                 val preferred = withContext(Dispatchers.IO) {
                     val audioOnly = _state.value.audioOnly
                     val requestedFile = File(localPath).takeIf { it.isFile }
-                    val requestedAudio = video.downloadedAudioOnly ?: localPath.endsWith(".m4a", ignoreCase = true)
+                    val requestedAudio = video.downloadedAudioOnly ?: com.marco.nuvox.data.AudioContainerFormat.entries.any {
+                        localPath.endsWith(".${it.extension}", ignoreCase = true)
+                    }
                     if (requestedAudio == audioOnly && requestedFile != null) {
                         requestedFile
                     } else {

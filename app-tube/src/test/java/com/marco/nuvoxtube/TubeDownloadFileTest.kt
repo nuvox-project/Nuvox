@@ -26,6 +26,16 @@ class TubeDownloadFileTest {
         assertNotEquals(tubeDownloadWorkName("track", true), tubeDownloadWorkName("track", false))
     }
 
+    @Test fun recognizesWebmAudioSiblingAlongsideVideo() {
+        val dir = files.newFolder()
+        val audioWebm = File(dir, "Tema - track.webm").apply { writeText("webm-audio") }
+        val videoMp4 = File(dir, "Tema - track.mp4").apply { writeText("mp4-video") }
+        val videoRecord = DownloadedSong("track", "Tema", "Canal", "", videoMp4.path, 1, isVideo = true)
+        val recoveredAudio = requireNotNull(videoRecord.legacyTubeSibling(dir))
+        assertFalse(recoveredAudio.isVideo)
+        assertEquals(audioWebm.canonicalPath, recoveredAudio.localPath)
+    }
+
     @Test fun failedRegistrationRollsBackOnlyTheNewFile() = runBlocking {
         val dir = files.newFolder()
         val destination = File(dir, "video.mp4")

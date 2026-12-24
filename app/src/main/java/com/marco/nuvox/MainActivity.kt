@@ -6,19 +6,30 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.unit.dp
+import androidx.core.graphics.drawable.toBitmap
 import com.marco.nuvox.data.AppSettings
 import com.marco.nuvox.data.SharedSongSearch
 import com.marco.nuvox.data.SpotifyLinkResolver
@@ -31,7 +42,10 @@ import com.marco.nuvox.ui.StartupUpdateNotice
 import com.marco.nuvox.ui.MainScreen
 import com.marco.nuvox.ui.NuvoxOnboardingOverlay
 import com.marco.nuvox.ui.PlaybackShortcut
+import com.marco.nuvox.ui.WelcomeCoverScreen
+import com.marco.nuvox.ui.nuvoxAndroidWelcomeConfig
 import com.marco.nuvox.ui.playbackShortcut
+import com.marco.nuvox.ui.shouldShowWelcomeCover
 import com.marco.nuvox.ui.theme.NuvoxTheme
 
 class MainActivity : ComponentActivity() {
@@ -152,6 +166,7 @@ class MainActivity : ComponentActivity() {
         // Forzar orientación vertical estricta para evitar rotaciones o deformaciones no deseadas
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
 
+        AppSettings.init(applicationContext)
         AppSettings.syncAccountsState(this)
 
         // Solo en el arranque limpio: si el sistema recrea la Activity no se vuelve a reproducir el mismo link.
@@ -165,6 +180,35 @@ class MainActivity : ComponentActivity() {
                 val controllerState = rememberMediaController()
                 val controller = controllerState.value
                 val coroutineScope = rememberCoroutineScope()
+                var openImportDialogTick by remember { mutableIntStateOf(0) }
+                var showWelcomeCover by remember {
+                    mutableStateOf(
+                        shouldShowWelcomeCover(
+                            hasSeen = AppSettings.hasSeenWelcomeCover,
+                            showOnStartup = AppSettings.showWelcomeOnStartup
+                        )
+                    )
+                }
+                var welcomeShowOnStartup by remember { mutableStateOf(AppSettings.showWelcomeOnStartup) }
+                val replayRequested = AppSettings.welcomeCoverReplayRequested
+                LaunchedEffect(replayRequested) {
+                    if (replayRequested) {
+                        welcomeShowOnStartup = AppSettings.showWelcomeOnStartup
+                        showWelcomeCover = true
+                        AppSettings.consumeWelcomeCoverRequest()
+                    }
+                }
+                val dismissWelcomeCover: (Boolean) -> Unit = { openImport ->
+                    AppSettings.updateWelcomeCover(
+                        hasSeen = true,
+                        showOnStartup = welcomeShowOnStartup
+                    )
+                    showWelcomeCover = false
+                    if (openImport) openImportDialogTick += 1
+                }
+                val appIcon = remember {
+                    applicationInfo.loadIcon(packageManager).toBitmap(192, 192).asImageBitmap()
+                }
 
                 Surface(modifier = Modifier.fillMaxSize()) {
                     Box(modifier = Modifier.fillMaxSize()) {
@@ -180,7 +224,8 @@ class MainActivity : ComponentActivity() {
                             incomingShortcut = incomingShortcut,
                             onShortcutConsumed = { incomingShortcut = null },
                             sharedSong = sharedSong,
-                            onSharedSongConsumed = { sharedSong = null }
+                            onSharedSongConsumed = { sharedSong = null },
+                            openImportDialogTick = openImportDialogTick
                         )
 
                         clipboardPrompt?.let { link ->
@@ -224,11 +269,34 @@ class MainActivity : ComponentActivity() {
                             storageContext = applicationContext,
                             platform = UpdatePlatform.ANDROID,
                             installedVersion = BuildConfig.VERSION_NAME,
-                            visible = clipboardPrompt == null
+                            visible = clipboardPrompt == null && !showWelcomeCover
                         )
 
                         // Guía interactiva paso a paso (aparece la primera vez o al repetirla desde Cuenta)
-                        NuvoxOnboardingOverlay()
+                        if (!showWelcomeCover) {
+                            NuvoxOnboardingOverlay()
+                        }
+
+                        if (showWelcomeCover) {
+                            BackHandler { dismissWelcomeCover(false) }
+                            WelcomeCoverScreen(
+                                config = remember { nuvoxAndroidWelcomeConfig(BuildConfig.VERSION_NAME) },
+                                logo = {
+                                    Image(
+                                        bitmap = appIcon,
+                                        contentDescription = "Logo de Nuvox",
+                                        modifier = Modifier
+                                            .size(64.dp)
+                                            .clip(RoundedCornerShape(16.dp))
+                                    )
+                                },
+                                showOnStartup = welcomeShowOnStartup,
+                                onShowOnStartupChange = { welcomeShowOnStartup = it },
+                                onPrimaryAction = { dismissWelcomeCover(false) },
+                                onSecondaryAction = { dismissWelcomeCover(true) },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     }
                 }
             }

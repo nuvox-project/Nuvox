@@ -92,6 +92,14 @@ android {
     }
 
     buildTypes {
+        if (providers.gradleProperty("nuvoxV2Preview").orNull == "true") {
+            create("v2preview") {
+                initWith(getByName("debug"))
+                applicationIdSuffix = ".v2preview"
+                versionNameSuffix = "-v2-preview"
+                matchingFallbacks += "debug"
+            }
+        }
         if (providers.gradleProperty("nuvoxPrueba").orNull == "true") {
             create("prueba") {
                 initWith(getByName("debug"))
@@ -146,6 +154,8 @@ dependencies {
 
     // Media3 (El corazón del reproductor y audio en segundo plano)
     implementation("androidx.media3:media3-exoplayer:1.11.1")
+    implementation("androidx.media3:media3-datasource:1.11.1")
+    implementation("androidx.media3:media3-database:1.11.1")
     implementation("androidx.media3:media3-session:1.11.1")
     implementation("androidx.media3:media3-common:1.11.1")
     implementation("androidx.media3:media3-ui:1.11.1")

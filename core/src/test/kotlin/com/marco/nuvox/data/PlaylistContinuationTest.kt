@@ -103,9 +103,14 @@ class PlaylistContinuationTest {
     }
 
     @Test
-    fun stopsAfterTwentyPagesIncludingTheInitialPage() = runBlocking {
+    fun stopsAfterConfiguredPageLimitIncludingTheInitialPage() = runBlocking {
         var requests = 0
-        val (tracks, incomplete) = YTMusicApi.collectPlaylistTracks(shelf("video-0", "0"), "", "") {
+        val (tracks, incomplete) = YTMusicApi.collectPlaylistTracks(
+            shelf("video-0", "0"),
+            "",
+            "",
+            maxPages = 20
+        ) {
             requests++
             response(shelf("video-$requests", requests.toString()))
         }
@@ -113,6 +118,44 @@ class PlaylistContinuationTest {
         assertEquals(19, requests)
         assertEquals(20, tracks.size)
         assertTrue(incomplete)
+    }
+
+    @Test
+    fun paginatesBeyond150ChainedItemsWithoutArtificialCap() = runBlocking {
+        val totalItems = 180
+        val pageSize = 10
+        val progressEvents = mutableListOf<Int>()
+
+        fun makePage(startIndex: Int, nextToken: String?): JSONObject {
+            val arr = JSONArray()
+            for (i in startIndex until minOf(startIndex + pageSize, totalItems)) {
+                arr.put(JSONObject().put("playlistVideoRenderer", JSONObject().put("videoId", "vid-$i")))
+            }
+            val obj = JSONObject().put("contents", arr)
+            if (nextToken != null) {
+                obj.put("nextContinuationData", JSONObject().put("continuation", nextToken))
+            }
+            return obj
+        }
+
+        val initial = makePage(0, "p1")
+        val (tracks, incomplete) = YTMusicApi.collectPlaylistTracks(
+            initial,
+            "",
+            "",
+            onProgress = { loaded -> progressEvents.add(loaded) }
+        ) { token ->
+            val pageIdx = token.removePrefix("p").toInt()
+            val start = pageIdx * pageSize
+            val next = if (start + pageSize < totalItems) "p${pageIdx + 1}" else null
+            response(makePage(start, next))
+        }
+
+        assertEquals(totalItems, tracks.size)
+        assertEquals(false, incomplete)
+        assertEquals(18, progressEvents.size)
+        assertEquals(10, progressEvents.first())
+        assertEquals(totalItems, progressEvents.last())
     }
 
     private fun shelf(videoId: String, token: String): JSONObject = JSONObject()

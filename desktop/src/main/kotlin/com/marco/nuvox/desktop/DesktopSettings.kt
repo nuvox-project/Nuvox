@@ -60,6 +60,8 @@ import com.marco.nuvox.ui.CheckForUpdates
 import com.marco.nuvox.data.LibraryBackup
 import com.marco.nuvox.data.LibraryImportResult
 import com.marco.nuvox.player.AudioQuality
+import com.marco.nuvox.player.HiFiAudioResolver
+import com.marco.nuvox.player.HiFiMirrorProbeResult
 import com.marco.nuvox.player.lyricsLanguageName
 import kotlinx.coroutines.*
 import java.awt.FileDialog
@@ -75,10 +77,10 @@ import java.text.Normalizer
 import kotlin.math.roundToInt
 
 private enum class SettingsCategory(val label: String, val keywords: String) {
-    ACCOUNT("Cuenta", "YouTube cookies.txt perfil sesión sincronizar cerrar sesión versión actualización repositorio"),
+    ACCOUNT("Cuenta", "YouTube cookies.txt perfil sesión sincronizar cerrar sesión versión actualización repositorio portada bienvenida presentación"),
     APPEARANCE("Apariencia", "tema oscuro claro sistema color tamaño escala app size barra superior navegación panel lateral logo icono inicio animaciones modo ligero biblioteca guardados"),
-    PLAYBACK("Reproducción", "mpv motor ecualizador bandas presets preamp normalizar volumen restaurar pestaña sponsorblock hardware video"),
-    LIBRARY("Biblioteca", "carpeta playlist caché borrar tamaño límite descargas streaming calidad resolución audio letras traducción tamaño fuente fondo visual compensación datos backup"),
+    PLAYBACK("Reproducción", "mpv motor ecualizador bandas presets preamp normalizar volumen restaurar pestaña sponsorblock hardware video hifi flac lossless"),
+    LIBRARY("Biblioteca", "carpeta playlist caché borrar tamaño límite descargas streaming calidad resolución audio hifi flac lossless mirror servidor personalizado letras traducción tamaño fuente fondo visual compensación datos backup"),
     WINDOW("Ventana", "minimizar bandeja tray mini reproductor controles hover posición reset skins clásico cassette vinilo y2k recordar tamaño borde barra compacta extra"),
     MAINTENANCE("Mantenimiento", "sistema windows inicio iniciar carpeta registro diagnóstico logs datos borrar restablecer fábrica reset"),
     SHORTCUTS("Atajos", "shortcuts teclado buscar espacio atrás adelante ctrl navegación pestañas pausa pista siguiente anterior volumen silenciar mini panel zoom reasignar limpiar restaurar")
@@ -112,23 +114,37 @@ internal fun saveDesktopPalette(file: File, palette: DesktopPalette): Boolean = 
 @Composable
 internal fun DesktopSettings(
     dir: File,
-    presets: List<String>,
-    preset: String?,
-    equalizerBands: List<Float>,
+    equalizerAvailable: Boolean,
+    equalizerState: DesktopEqualizerState,
+    equalizerCustomProfiles: List<DesktopEqualizerProfile>,
+    onEqualizerEnabled: (Boolean) -> Unit,
+    onEqualizerPreset: (String) -> Unit,
     onBandChange: (Int, Float) -> Unit,
+    onEqualizerPreamp: (Float) -> Unit,
+    onEqualizerAutoPreamp: (Boolean) -> Unit,
+    onEqualizerBassBoost: (Float) -> Unit,
+    onEqualizerStereoWidth: (Float) -> Unit,
+    onEqualizerVocalAttenuation: (Boolean) -> Unit = {},
+    onSaveEqualizerProfile: (String) -> Unit,
+    onRenameEqualizerProfile: (String, String) -> Unit,
+    onDeleteEqualizerProfile: (String) -> Unit,
+    onResetEqualizer: () -> Unit,
     selectedPalette: DesktopPalette,
     paletteError: Boolean,
     onPalette: (DesktopPalette) -> Unit,
     selectedLogo: DesktopLogo,
     logoError: Boolean,
     onLogo: (DesktopLogo) -> Unit,
-    onPreset: (String?) -> Unit,
     onImportSpotify: () -> Unit,
+    onShowWelcomeCover: () -> Unit = {},
     downloadPaths: List<String>,
     canDeleteDownloads: Boolean,
     onDeleteDownloads: () -> Unit,
     factoryResetReady: Boolean,
     onFactoryReset: (includeDownloads: Boolean) -> String?,
+    onProbeHiFiMirror: suspend (String) -> HiFiMirrorProbeResult = { HiFiAudioResolver().probeMirror(it) },
+    onRefreshHiFiMirrors: suspend () -> Int = { HiFiAudioResolver().refreshMirrors().size },
+    onCustomHiFiMirrorChanged: () -> Unit = {},
     accountContent: @Composable () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -330,18 +346,24 @@ internal fun DesktopSettings(
                 }
 
                 if (SettingsCategory.PLAYBACK in matches) SettingsSection("Reproducción") {
-                    SettingsRow(Icons.Filled.MusicNote, "Motor de audio", if (presets.isEmpty()) "Salida del sistema" else "libmpv · salida predeterminada del sistema")
-                    if (presets.isNotEmpty()) {
-                        val mode = preset ?: if (equalizerBands.any { it != 0f }) "Personalizado" else "Plano"
-                        val choices = listOf("Plano") + listOf(mode).filter { it == "Personalizado" } + presets
-                        SettingsChoice(
-                            Icons.Filled.GraphicEq, "Ecualizador de música", "Elegí un perfil y ajustá sus bandas.",
-                            mode, choices, { it }, { if (it != "Personalizado") onPreset(it.takeUnless { it == "Plano" }) }
+                    SettingsRow(Icons.Filled.MusicNote, "Motor de audio", if (!equalizerAvailable) "Salida del sistema" else "libmpv · salida predeterminada del sistema")
+                    if (equalizerAvailable) {
+                        DesktopEqualizerConsole(
+                            state = equalizerState,
+                            customProfiles = equalizerCustomProfiles,
+                            onEnabledChange = onEqualizerEnabled,
+                            onSelectPreset = onEqualizerPreset,
+                            onBandChange = onBandChange,
+                            onPreampChange = onEqualizerPreamp,
+                            onAutoPreampChange = onEqualizerAutoPreamp,
+                            onBassBoostChange = onEqualizerBassBoost,
+                            onStereoWidthChange = onEqualizerStereoWidth,
+                            onVocalAttenuationChange = onEqualizerVocalAttenuation,
+                            onSaveProfile = onSaveEqualizerProfile,
+                            onRenameProfile = onRenameEqualizerProfile,
+                            onDeleteProfile = onDeleteEqualizerProfile,
+                            onReset = onResetEqualizer
                         )
-                        EqualizerBandControl(equalizerBands, onBandChange)
-                        SettingsSlider("Preamp", "Ganancia general después del ecualizador.", DesktopLayoutPreferences.preamp,
-                            -12..12, 1, " dB") { DesktopLayoutPreferences.preamp = it }
-                        TextButton({ onPreset(null); DesktopLayoutPreferences.preamp = 0 }) { Text("Restablecer ecualizador") }
                         SettingsToggle("Normalizar volumen", "Ajusta las diferencias de volumen durante la reproducción.",
                             DesktopLayoutPreferences.normalizeVolume) { DesktopLayoutPreferences.normalizeVolume = it }
                     }
@@ -368,7 +390,14 @@ internal fun DesktopSettings(
                     }
                 }
 
-                if (libraryGroup("calidad audio streaming video resolución tube descarga")) SettingsSection("Calidad de audio y video") {
+                if (libraryGroup("calidad audio hifi flac lossless mirror servidor personalizado streaming video resolución tube descarga")) SettingsSection("Calidad de audio y video") {
+                    var customMirrorInput by remember(DesktopPreferences.customHiFiMirrorUrl) {
+                        mutableStateOf(DesktopPreferences.customHiFiMirrorUrl)
+                    }
+                    var mirrorActionBusy by remember { mutableStateOf(false) }
+                    var mirrorStatusText by remember { mutableStateOf<String?>(null) }
+                    var mirrorStatusOk by remember { mutableStateOf<Boolean?>(null) }
+
                     SettingsChoice(
                         Icons.Filled.HighQuality, "Calidad de audio", "Para streaming y nuevas descargas de música.",
                         DesktopPreferences.audioQuality, AudioQuality.entries,
@@ -381,6 +410,107 @@ internal fun DesktopSettings(
                         },
                         onSelect = { savePlayback { DesktopPreferences.updateAudioQuality(it) } }
                     )
+                    SettingsToggle(
+                        title = "Preferir audio HiFi FLAC (cuando esté disponible)",
+                        detail = "Busca streams FLAC verificados (Tidal HiFi, Qobuz, Archive.org) y vuelve automáticamente a YouTube Music si no hay coincidencia.",
+                        value = DesktopPreferences.preferHiFiFlac,
+                        onChange = { savePlayback { DesktopPreferences.updatePreferHiFiFlac(it) } }
+                    )
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = customMirrorInput,
+                            onValueChange = { raw ->
+                                customMirrorInput = raw
+                                mirrorStatusText = null
+                                mirrorStatusOk = null
+                                savePlayback {
+                                    DesktopPreferences.updateCustomHiFiMirrorUrl(raw)
+                                    onCustomHiFiMirrorChanged()
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true,
+                            label = { Text("Servidor HiFi personalizado (opcional)") },
+                            placeholder = { Text("https://...") },
+                            textStyle = MaterialTheme.typography.bodyMedium
+                        )
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            itemVerticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FilledTonalButton(
+                                onClick = {
+                                    val target = customMirrorInput.trim()
+                                    if (target.isEmpty() || mirrorActionBusy) return@FilledTonalButton
+                                    mirrorActionBusy = true
+                                    mirrorStatusText = "Probando servidor..."
+                                    mirrorStatusOk = null
+                                    scope.launch {
+                                        try {
+                                            val result = onProbeHiFiMirror(target)
+                                            mirrorStatusOk = result.available
+                                            mirrorStatusText = if (result.available) {
+                                                "Conectado · ${result.latencyMs} ms"
+                                            } else {
+                                                if (result.detail.isNotBlank()) "No disponible (${result.detail})" else "No disponible"
+                                            }
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (_: Exception) {
+                                            mirrorStatusOk = false
+                                            mirrorStatusText = "No disponible"
+                                        } finally {
+                                            mirrorActionBusy = false
+                                        }
+                                    }
+                                },
+                                enabled = !mirrorActionBusy && customMirrorInput.isNotBlank()
+                            ) {
+                                Text("Probar")
+                            }
+                            FilledTonalButton(
+                                onClick = {
+                                    if (mirrorActionBusy) return@FilledTonalButton
+                                    mirrorActionBusy = true
+                                    mirrorStatusText = "Actualizando mirrors..."
+                                    mirrorStatusOk = null
+                                    scope.launch {
+                                        try {
+                                            val activeCount = onRefreshHiFiMirrors()
+                                            mirrorStatusOk = activeCount > 0
+                                            mirrorStatusText = "Mirrors actualizados · $activeCount activos"
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (_: Exception) {
+                                            mirrorStatusOk = false
+                                            mirrorStatusText = "No se pudieron actualizar los mirrors"
+                                        } finally {
+                                            mirrorActionBusy = false
+                                        }
+                                    }
+                                },
+                                enabled = !mirrorActionBusy
+                            ) {
+                                Text("Actualizar mirrors")
+                            }
+                            mirrorStatusText?.let { status ->
+                                Text(
+                                    text = status,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = when (mirrorStatusOk) {
+                                        true -> MaterialTheme.colorScheme.primary
+                                        false -> MaterialTheme.colorScheme.error
+                                        null -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            }
+                        }
+                    }
                     SettingsChoice(
                         Icons.Filled.OndemandVideo, "Resolución preferida de Tube", "Se aplica al abrir un video.",
                         DesktopPreferences.maxVideoHeight, DesktopPreferences.videoHeights,
@@ -495,6 +625,9 @@ internal fun DesktopSettings(
                         }
                     ) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                            FilledTonalButton(onClick = onShowWelcomeCover) {
+                                Text("Ver portada de presentación")
+                            }
                             FilledTonalButton(onClick = { uriHandler.openUri(NuvoxProjectLinks.REPOSITORY) }) {
                                 Text("Repositorio en GitHub")
                                 Spacer(Modifier.width(6.dp))
@@ -586,7 +719,7 @@ internal fun DesktopSettings(
     if (confirmReset) {
         AlertDialog({ confirmReset = false }, title = { Text("Restablecer personalización") },
             text = { Text("Se restablecerán los ajustes de interfaz, el ecualizador y los atajos. Se conservarán tu cuenta y biblioteca.") },
-            confirmButton = { TextButton({ confirmReset = false; DesktopLayoutPreferences.reset(); onPreset(null) }) { Text("Restablecer") } },
+            confirmButton = { TextButton({ confirmReset = false; DesktopLayoutPreferences.reset(); onResetEqualizer() }) { Text("Restablecer") } },
             dismissButton = { TextButton({ confirmReset = false }) { Text("Cancelar") } })
     }
     if (confirmDelete) {
@@ -750,24 +883,6 @@ private fun SettingsSlider(title: String, detail: String, value: Int, range: Int
             drag?.roundToInt()?.let(onChange)
             drag = null
         })
-}
-
-@Composable
-private fun EqualizerBandControl(bands: List<Float>, onChange: (Int, Float) -> Unit) {
-    var selected by remember { mutableIntStateOf(0) }
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        desktopEqualizerFrequencies.forEachIndexed { index, frequency ->
-            FilterChip(selected == index, { selected = index }, label = { Text("$frequency Hz") })
-        }
-    }
-    val gain = bands[selected]
-    var drag by remember(selected, gain) { mutableStateOf<Float?>(null) }
-    Text("Ganancia de ${desktopEqualizerFrequencies[selected]} Hz · ${"%.1f".format(drag ?: gain)} dB",
-        style = MaterialTheme.typography.labelLarge)
-    Slider(drag ?: gain, { drag = it }, valueRange = -18f..18f, onValueChangeFinished = {
-        drag?.let { onChange(selected, (it * 10f).roundToInt() / 10f) }
-        drag = null
-    })
 }
 
 @Composable

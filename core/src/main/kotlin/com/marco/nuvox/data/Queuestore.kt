@@ -12,8 +12,8 @@ import org.json.JSONObject
 
 // Persistencia de la cola de reproducción (DataStore "playback_queue_store").
 // Los campos de SearchResult que se guardan: videoId, title, artist,
-// thumbnail, duration (Int), durationText, publishedTime y views (String).
-// Si SearchResult cambia, ajustar save() y restore() juntos.
+// thumbnail, duration (Int), durationText, publishedTime, views y isExplicit.
+// Si SearchResult cambia, ajustar encodeQueueJson() y decodeQueueJson() juntos.
 
 object QueueStore {
     private val KEY_QUEUE_JSON = stringPreferencesKey("queue_json")
@@ -30,13 +30,7 @@ object QueueStore {
         val repeatMode: RepeatMode
     )
 
-    suspend fun save(
-        context: Any,
-        queue: List<SearchResult>,
-        currentIndex: Int,
-        shuffleEnabled: Boolean,
-        repeatMode: RepeatMode
-    ) {
+    internal fun encodeQueueJson(queue: List<SearchResult>): String {
         val jsonArray = JSONArray()
         queue.forEach { song ->
             val obj = JSONObject()
@@ -48,21 +42,13 @@ object QueueStore {
             obj.put("durationText", song.durationText)
             obj.put("publishedTime", song.publishedTime)
             obj.put("views", song.views)
+            obj.put("isExplicit", song.isExplicit)
             jsonArray.put(obj)
         }
-
-        ds(context).edit { prefs ->
-            prefs[KEY_QUEUE_JSON] = jsonArray.toString()
-            prefs[KEY_CURRENT_INDEX] = currentIndex
-            prefs[KEY_SHUFFLE_ENABLED] = shuffleEnabled
-            prefs[KEY_REPEAT_MODE] = repeatMode.name
-        }
+        return jsonArray.toString()
     }
 
-    suspend fun restore(context: Any): RestoredState? {
-        val prefs = ds(context).data.first()
-        val jsonString = prefs[KEY_QUEUE_JSON] ?: return null
-
+    internal fun decodeQueueJson(jsonString: String): List<SearchResult>? {
         val jsonArray = try {
             JSONArray(jsonString)
         } catch (e: Exception) {
@@ -70,7 +56,7 @@ object QueueStore {
             return null
         }
 
-        val queue = mutableListOf<SearchResult>()
+        val queue = ArrayList<SearchResult>(jsonArray.length())
         for (i in 0 until jsonArray.length()) {
             val obj = jsonArray.getJSONObject(i)
             queue.add(
@@ -82,10 +68,56 @@ object QueueStore {
                     duration = obj.optInt("duration", 0),
                     durationText = obj.optString("durationText", ""),
                     publishedTime = obj.optString("publishedTime", ""),
-                    views = obj.optString("views", "")
+                    views = obj.optString("views", ""),
+                    isExplicit = obj.optBoolean("isExplicit", false)
                 )
             )
         }
+        return queue
+    }
+
+    suspend fun save(
+        context: Any,
+        queue: List<SearchResult>,
+        currentIndex: Int,
+        shuffleEnabled: Boolean,
+        repeatMode: RepeatMode
+    ) {
+        val encoded = encodeQueueJson(queue)
+        ds(context).edit { prefs ->
+            prefs[KEY_QUEUE_JSON] = encoded
+            prefs[KEY_CURRENT_INDEX] = currentIndex
+            prefs[KEY_SHUFFLE_ENABLED] = shuffleEnabled
+            prefs[KEY_REPEAT_MODE] = repeatMode.name
+        }
+    }
+
+    /**
+     * Actualiza únicamente el cursor y modos de reproducción sin volver a serializar
+     * el JSON completo de la cola cuando la lista de canciones no cambió.
+     * Si el JSON aún no existe en disco, usa [fallbackQueue] para persistirlo completo.
+     */
+    suspend fun saveCursor(
+        context: Any,
+        currentIndex: Int,
+        shuffleEnabled: Boolean,
+        repeatMode: RepeatMode,
+        fallbackQueue: List<SearchResult>? = null
+    ) {
+        ds(context).edit { prefs ->
+            if (prefs[KEY_QUEUE_JSON] == null && fallbackQueue != null) {
+                prefs[KEY_QUEUE_JSON] = encodeQueueJson(fallbackQueue)
+            }
+            prefs[KEY_CURRENT_INDEX] = currentIndex
+            prefs[KEY_SHUFFLE_ENABLED] = shuffleEnabled
+            prefs[KEY_REPEAT_MODE] = repeatMode.name
+        }
+    }
+
+    suspend fun restore(context: Any): RestoredState? {
+        val prefs = ds(context).data.first()
+        val jsonString = prefs[KEY_QUEUE_JSON] ?: return null
+        val queue = decodeQueueJson(jsonString) ?: return null
 
         val currentIndex = prefs[KEY_CURRENT_INDEX] ?: -1
         val shuffleEnabled = prefs[KEY_SHUFFLE_ENABLED] ?: false

@@ -20,18 +20,22 @@ import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
+import com.marco.nuvox.data.AudioContainerFormat
+import com.marco.nuvox.data.AudioContainerInspector
 import com.marco.nuvox.data.DownloadStatus
 import com.marco.nuvox.data.DownloadedSong
 import com.marco.nuvox.data.DownloadsStore
+import com.marco.nuvox.data.MusicFileDownloader
 import com.marco.nuvox.data.YTMusicApi
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
-import okhttp3.Request
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Worker que descarga audio o video de YouTube via YTMusicApi/NewPipeExtractor
@@ -61,12 +65,15 @@ class TubeDownloadWorker(
 
         /** Tope de seguridad: 1 GB (videos pueden ser grandes). */
         private const val MAX_DOWNLOAD_BYTES = 1024L * 1024 * 1024
+        private const val MAX_RETRY_COUNT = 2
     }
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(60, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
         .build()
+
+    private val downloader = MusicFileDownloader(client)
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val videoId   = inputData.getString(KEY_VIDEO_ID)   ?: return@withContext Result.failure()
@@ -86,13 +93,130 @@ class TubeDownloadWorker(
             ensureNotificationChannel()
             setForeground(createForegroundInfo(title))
 
-            // 2. Preparar el archivo de destino
-            val safeTitle = title.replace(Regex("[\\\\/:*?\"<>|]"), "").take(100)
-            val extension = if (audioOnly) "m4a" else "mp4"
+            // 2. Preparar carpeta de destino y verificar si ya existe una descarga válida en disco
+            val safeTitle = title.replace(Regex("[\\\\/:*?\"<>|]"), "").trim().take(100).ifEmpty { "Video" }
             val musicRoot = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC)
                 ?: File(context.filesDir, "music")
             val tubeDir = File(musicRoot, "NuvoxTube").apply { mkdirs() }
-            val file = File(tubeDir, "$safeTitle - $videoId.$extension")
+            val baseName = "$safeTitle - $videoId"
+
+            val existingValidFile = if (audioOnly) {
+                AudioContainerFormat.entries
+                    .map { fmt -> fmt to File(tubeDir, "$baseName.${fmt.extension}") }
+                    .firstOrNull { (fmt, candidate) ->
+                        candidate.isFile &&
+                            candidate.length() in 1..MAX_DOWNLOAD_BYTES &&
+                            AudioContainerInspector.detect(candidate) == fmt
+                    }?.second
+            } else {
+                val candidate = File(tubeDir, "$baseName.mp4")
+                candidate.takeIf {
+                    it.isFile &&
+                        it.length() in 1..MAX_DOWNLOAD_BYTES &&
+                        AudioContainerInspector.detect(it) == AudioContainerFormat.M4A
+                }
+            }
+
+            if (existingValidFile != null) {
+                val existingRecord = DownloadedSong(
+                    videoId = videoId,
+                    title = title,
+                    artist = channel,
+                    thumbnail = thumbnail,
+                    localPath = existingValidFile.absolutePath,
+                    downloadedAt = System.currentTimeMillis(),
+                    isVideo = !audioOnly
+                )
+                publishTubeDownload(null, existingValidFile) { DownloadsStore.restoreDownload(context, existingRecord) }
+                publishTubeMediaToPublicStorage(context, existingValidFile, isVideo = !audioOnly)
+                showCompletedNotification(title)
+                return@withContext Result.success()
+            }
+
+            fun temporal(): File = File.createTempFile("tube-", ".part", tubeDir).also { temporales.add(it) }
+            val salida = temporal()
+            val tStartTransfer = System.currentTimeMillis()
+            val lastNotificationUpdateMs = AtomicLong(0L)
+            val notifyProgress: (Long, Long) -> Unit = { received, total ->
+                if (total > 0L) {
+                    val now = System.currentTimeMillis()
+                    val prev = lastNotificationUpdateMs.get()
+                    if (now - prev >= 400L && lastNotificationUpdateMs.compareAndSet(prev, now)) {
+                        val pct = ((received * 100L) / total).toInt().coerceIn(0, 100)
+                        updateProgressNotification(title, pct)
+                    }
+                }
+            }
+
+            val resolvedExtension: String
+            if (audioOnly) {
+                val url = YTMusicApi.getDownloadAudioUrl(videoId, extraSkip = runAttemptCount)
+                    ?: YTMusicApi.getVideoSources(videoId, 360)?.audioUrl
+                    ?: throw IOException("Audio no disponible")
+                descargar(url, salida, MAX_DOWNLOAD_BYTES, notifyProgress)
+                val container = AudioContainerInspector.detect(salida)
+                    ?: throw IOException("Contenedor de audio no reconocido o archivo corrupto")
+                resolvedExtension = container.extension
+            } else {
+                val sources = YTMusicApi.getVideoSources(videoId, 720) ?: throw IOException("Video no disponible")
+                val progressive = sources.progressiveUrl
+                if (!progressive.isNullOrBlank()) {
+                    descargar(progressive, salida, MAX_DOWNLOAD_BYTES, notifyProgress)
+                } else {
+                    val videoUrl = sources.videoOnlyUrl ?: throw IOException("Falta la pista de video")
+                    val audioUrl = sources.audioUrl ?: throw IOException("Falta la pista de audio")
+                    val video = temporal()
+                    val audio = temporal()
+                    val videoBytes = AtomicLong(0L)
+                    val videoTotal = AtomicLong(0L)
+                    val audioBytes = AtomicLong(0L)
+                    val audioTotal = AtomicLong(0L)
+                    val pushCombinedProgress = {
+                        val total = videoTotal.get() + audioTotal.get()
+                        if (total > MAX_DOWNLOAD_BYTES) {
+                            // El chequeo estricto también ocurre al terminar antes de muxear
+                        }
+                        notifyProgress(videoBytes.get() + audioBytes.get(), total)
+                    }
+                    coroutineScope {
+                        val vJob = async {
+                            descargar(videoUrl, video, MAX_DOWNLOAD_BYTES) { rec, tot ->
+                                videoBytes.set(rec)
+                                if (tot > 0) videoTotal.set(tot)
+                                pushCombinedProgress()
+                            }
+                        }
+                        val aJob = async {
+                            descargar(audioUrl, audio, MAX_DOWNLOAD_BYTES) { rec, tot ->
+                                audioBytes.set(rec)
+                                if (tot > 0) audioTotal.set(tot)
+                                pushCombinedProgress()
+                            }
+                        }
+                        vJob.await()
+                        aJob.await()
+                    }
+                    if (video.length() + audio.length() > MAX_DOWNLOAD_BYTES) {
+                        throw IOException("Descarga combinada demasiado grande")
+                    }
+                    combinarPistas(video, audio, salida)
+                }
+                if (AudioContainerInspector.detect(salida) != AudioContainerFormat.M4A) {
+                    throw IOException("Contenedor MP4 de video no válido o archivo corrupto")
+                }
+                resolvedExtension = "mp4"
+            }
+            Log.d(
+                "TubeDownloadWorker",
+                "Transferencia completa en ${System.currentTimeMillis() - tStartTransfer} ms (${salida.length()} bytes)"
+            )
+            currentCoroutineContext().ensureActive()
+            if (salida.length() !in 1..MAX_DOWNLOAD_BYTES) {
+                throw IOException("No se pudo guardar la descarga")
+            }
+
+            val file = File(tubeDir, "$baseName.$resolvedExtension")
+            Log.d("TubeDownloadWorker", "Destino verificado ($resolvedExtension): ${file.absolutePath}")
             val record = DownloadedSong(
                 videoId = videoId,
                 title = title,
@@ -102,42 +226,11 @@ class TubeDownloadWorker(
                 downloadedAt = System.currentTimeMillis(),
                 isVideo = !audioOnly
             )
-            // En versiones anteriores la otra variante podía desplazar este registro.
-            if (file.isFile && file.length() in 1..MAX_DOWNLOAD_BYTES) {
-                publishTubeDownload(null, file) { DownloadsStore.restoreDownload(context, record) }
-                showCompletedNotification(title)
-                return@withContext Result.success()
-            }
-
-            Log.d("TubeDownloadWorker", "Destino: ${file.absolutePath}")
-
-            fun temporal(): File = File.createTempFile("tube-", ".part", tubeDir).also { temporales.add(it) }
-            val salida = temporal()
-            if (audioOnly) {
-                val url = YTMusicApi.getAudioUrl(videoId) ?: YTMusicApi.getVideoSources(videoId, 360)?.audioUrl
-                    ?: throw IOException("Audio no disponible")
-                descargar(url, salida, MAX_DOWNLOAD_BYTES)
-            } else {
-                val sources = YTMusicApi.getVideoSources(videoId, 720) ?: throw IOException("Video no disponible")
-                val progressive = sources.progressiveUrl
-                if (!progressive.isNullOrBlank()) {
-                    descargar(progressive, salida, MAX_DOWNLOAD_BYTES)
-                } else {
-                    val videoUrl = sources.videoOnlyUrl ?: throw IOException("Falta la pista de video")
-                    val audioUrl = sources.audioUrl ?: throw IOException("Falta la pista de audio")
-                    val video = temporal()
-                    val audio = temporal()
-                    descargar(videoUrl, video, MAX_DOWNLOAD_BYTES)
-                    descargar(audioUrl, audio, MAX_DOWNLOAD_BYTES - video.length())
-                    combinarPistas(video, audio, salida)
-                }
-            }
-            currentCoroutineContext().ensureActive()
-            if (salida.length() !in 1..MAX_DOWNLOAD_BYTES) {
-                throw IOException("No se pudo guardar la descarga")
-            }
 
             publishTubeDownload(salida, file) { DownloadsStore.restoreDownload(context, record) }
+            if (!publishTubeMediaToPublicStorage(context, file, isVideo = !audioOnly)) {
+                Log.w("TubeDownloadWorker", "No se pudo publicar en almacenamiento compartido; disponible dentro de Nuvox Tube")
+            }
 
             showCompletedNotification(title)
             Log.d("TubeDownloadWorker", "Registro en DownloadsStore OK para videoId=$videoId")
@@ -146,7 +239,13 @@ class TubeDownloadWorker(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e("TubeDownloadWorker", "Excepción inesperada en doWork(): ${e.message}", e)
+            Log.e("TubeDownloadWorker", "Excepción en doWork() (intento=$runAttemptCount): ${e.message}", e)
+            if (audioOnly) {
+                YTMusicApi.reportAudioUrlRejected(videoId)
+                if (runAttemptCount < MAX_RETRY_COUNT) {
+                    return@withContext Result.retry()
+                }
+            }
             showCompletedNotification(title, success = false)
             Result.failure()
         } finally {
@@ -156,40 +255,32 @@ class TubeDownloadWorker(
     }
 
     /**
-     * Descarga simple en un solo stream — funciona bien para la mayoría de los
-     * streams de YouTube que ya vienen con progresivo (video+audio).
+     * Descarga paralela por fragmentos HTTP Range mediante MusicFileDownloader (:core),
+     * evitando el límite ~50 KB/s que aplica googlevideo.com a conexiones GET sin Range.
      */
-    private suspend fun descargar(url: String, file: File, limite: Long) {
-        val request = Request.Builder()
-            .url(url)
-            .addHeader(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36"
-            )
-            .addHeader("Referer", "https://www.youtube.com/")
-            .build()
-
-        client.newCall(request).execute().use { response ->
-            val body = response.body ?: throw IOException("Respuesta vacía")
-            if (response.code != 200 || response.header("Content-Range") != null) throw IOException("HTTP ${response.code}")
-            val declared = body.contentLength()
-            if (declared > limite) throw IOException("Descarga demasiado grande")
-            var total = 0L
-            body.byteStream().use { input ->
-                FileOutputStream(file).use { output ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val read = input.read(buffer)
-                        if (read == -1) break
-                        total += read
-                        if (total > limite) throw IOException("Descarga demasiado grande")
-                        output.write(buffer, 0, read)
-                    }
-                }
-            }
-            if (total == 0L || (declared >= 0 && total != declared)) throw IOException("Descarga incompleta")
+    private suspend fun descargar(
+        url: String,
+        file: File,
+        limite: Long,
+        onProgress: ((Long, Long) -> Unit)? = null
+    ) {
+        val ok = downloader.descargar(url, file, maxBytes = limite, onProgress = onProgress)
+        if (!ok || !file.isFile || file.length() !in 1..limite) {
+            throw IOException("Descarga incompleta o inválida")
         }
+    }
+
+    private fun updateProgressNotification(title: String, percent: Int) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setContentTitle("Descargando ($percent%)")
+            .setContentText(title)
+            .setSmallIcon(R.drawable.ic_stat_download)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setProgress(100, percent, false)
+            .build()
+        nm.notify(id.hashCode(), notification)
     }
 
     private suspend fun combinarPistas(video: File, audio: File, salida: File) {

@@ -58,6 +58,7 @@ internal fun TubeSettingsScreen(
     onSyncAccount: () -> Unit = {},
     onRemoveAccount: (String) -> Unit = {},
     onLogout: () -> Unit = {},
+    onShowWelcomeCover: () -> Unit = {},
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
@@ -124,6 +125,12 @@ internal fun TubeSettingsScreen(
                 }
                 TubeRow("Borrar historial", Icons.Rounded.Delete, "Eliminar el historial de este dispositivo") { confirmClearHistory = true }
                 Section("Acerca de")
+                TubeRow(
+                    "Ver portada de presentación",
+                    Icons.Rounded.AutoAwesome,
+                    "Muestra la bienvenida de NuvoxTube y la opción de inicio",
+                    action = onShowWelcomeCover
+                )
                 NuvoxAboutContent(
                     BuildConfig.VERSION_NAME,
                     NuvoxProjectLinks.TUBE_RELEASES,

@@ -94,6 +94,7 @@ fun MainScreen(
     onShortcutConsumed: () -> Unit = {},
     sharedSong: SharedSongSearch? = null,
     onSharedSongConsumed: () -> Unit = {},
+    openImportDialogTick: Int = 0,
 ) {
     val navController = rememberNavController()
     val items = listOf(Screen.Home, Screen.Search, Screen.Library, Screen.Explore)
@@ -113,6 +114,12 @@ fun MainScreen(
 
     var playlistImportLink by remember { mutableStateOf<String?>(null) }
     var pendingSpotifyTrack by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(openImportDialogTick) {
+        if (openImportDialogTick > 0) {
+            playlistImportLink = ""
+        }
+    }
 
     LaunchedEffect(incomingLink) {
         val incoming = incomingLink ?: return@LaunchedEffect

@@ -84,6 +84,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import com.marco.nuvox.player.PreviewFlacSource
 import androidx.media3.session.MediaController
 import coil.compose.AsyncImage
 import com.marco.nuvox.data.AppSettings
@@ -133,12 +134,6 @@ private const val SEEK_STEP_MS = 15_000L
 private const val PROGRESS_TICK_MS = 250L
 // Letras sincronizadas: solo cuando la pestaña Letra está realmente a la vista.
 private const val LYRICS_TICK_MS = 100L
-
-private enum class PlayerSheetTab(val label: String, val previewLabel: String) {
-    UP_NEXT("A continuación", "Siguiente"),
-    LYRICS("Letra", "Letra"),
-    SIMILAR("Similares", "Similares")
-}
 
 private data class SongCreditsInfo(
     val title: String,
@@ -197,6 +192,7 @@ fun PlayerScreen(
 
     var isPlaying by remember { mutableStateOf(controller.isPlaying) }
     var currentMediaItem by remember { mutableStateOf(controller.currentMediaItem) }
+    var inputCodec by remember(controller) { mutableStateOf(PreviewFlacSource.inputCodec(controller.currentTracks)) }
     var currentPosition by remember { mutableLongStateOf(controller.currentPosition) }
     var duration by remember { mutableLongStateOf(if (controller.duration > 0) controller.duration else 0L) }
 
@@ -243,6 +239,7 @@ fun PlayerScreen(
     }
 
     val currentVideoId = currentMediaItem?.mediaId
+    val flacDecisions by PreviewFlacSource.playbackDecisions.collectAsStateWithLifecycle()
     val favoritesFlow = remember(context) { FavoritesStore.getFavorites(context) }
     val favorites by favoritesFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val isFavorite = remember(favorites, currentVideoId) {
@@ -260,7 +257,6 @@ fun PlayerScreen(
         downloads.find { it.videoId == currentVideoId }
     }
     val isDownloading = currentVideoId != null && downloadingIds.contains(currentVideoId)
-
     var songForPlaylist by remember { mutableStateOf<SearchResult?>(null) }
     var showOverflowSheet by remember { mutableStateOf(false) }
     val overflowSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -302,6 +298,23 @@ fun PlayerScreen(
 
     val queueSongs by PlaybackQueue.queueFlow.collectAsStateWithLifecycle()
     val queueCurrentIndex by PlaybackQueue.currentIndexFlow.collectAsStateWithLifecycle()
+
+    fun currentSongForPlaylist(): SearchResult? {
+        val item = currentMediaItem ?: return null
+        return queueSongs.getOrNull(queueCurrentIndex)
+            ?.takeIf { it.videoId == item.mediaId }
+            ?: SearchResult(
+                videoId = item.mediaId,
+                title = item.mediaMetadata.title?.toString() ?: "Desconocido",
+                artist = item.mediaMetadata.artist?.toString() ?: "Desconocido",
+                thumbnail = item.mediaMetadata.artworkUri?.toString().orEmpty(),
+                duration = 0,
+                durationText = "",
+                publishedTime = "",
+                views = ""
+            )
+    }
+
     val shuffleEnabled by PlaybackQueue.shuffleEnabledFlow.collectAsStateWithLifecycle()
     val repeatMode by PlaybackQueue.repeatModeFlow.collectAsStateWithLifecycle()
 
@@ -352,44 +365,12 @@ fun PlayerScreen(
         }
     }
 
-    fun saveSongMixAsPlaylist(seed: MediaItem) {
-        coroutineScope.launch {
-            val seedResult = SearchResult(
-                videoId = seed.mediaId,
-                title = seed.mediaMetadata.title?.toString() ?: "Desconocido",
-                artist = seed.mediaMetadata.artist?.toString() ?: "Desconocido",
-                thumbnail = seed.mediaMetadata.artworkUri?.toString() ?: "",
-                duration = 0,
-                durationText = "",
-                publishedTime = "",
-                views = ""
-            )
-            Toast.makeText(context, "Generando playlist desde ${seedResult.title}...", Toast.LENGTH_SHORT).show()
-            val related = withContext(Dispatchers.IO) {
-                val tracks = SimilarSongsEngine.generate(context, seedResult, limit = 22,
-                    useHistory = !AppSettings.incognitoMode)
-                if (tracks.isNotEmpty()) {
-                    PlaylistsStore.generatePlaylistFromSong(context, seedResult, tracks)
-                }
-                tracks
-            }
-            if (related.isEmpty()) {
-                Toast.makeText(context, "No se pudo generar la playlist ahora", Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(
-                    context,
-                    "Playlist guardada en Biblioteca (${related.size + 1} canciones)",
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-        }
-    }
+    var sheetProgress by remember { mutableFloatStateOf(0f) }
+    var sheetAnimationJob by remember { mutableStateOf<Job?>(null) }
 
-    var selectedTab by remember { mutableStateOf(PlayerSheetTab.UP_NEXT) }
-
-    LaunchedEffect(showCreditsSheet, selectedTab, currentVideoId) {
+    LaunchedEffect(showCreditsSheet, sheetProgress, currentVideoId) {
         val item = currentMediaItem
-        if ((!showCreditsSheet && selectedTab != PlayerSheetTab.SIMILAR) || item == null) return@LaunchedEffect
+        if ((!showCreditsSheet && sheetProgress <= 0.02f) || item == null) return@LaunchedEffect
         if (creditsLoadedForVideoId == item.mediaId && creditsInfo != null) return@LaunchedEffect
 
         isLoadingCredits = true
@@ -441,13 +422,14 @@ fun PlayerScreen(
     val artworkSwipeThresholdPx = with(density) { 80.dp.toPx() }
     var artworkDragAccum by remember { mutableFloatStateOf(0f) }
 
-    var sheetProgress by remember { mutableFloatStateOf(0f) }
-    var sheetAnimationJob by remember { mutableStateOf<Job?>(null) }
     val sheetMaxHeightPx = screenHeightPx * 0.92f
     val sheetMaxHeightDp = with(density) { sheetMaxHeightPx.toDp() }
 
+    var showImmersiveLyrics by rememberSaveable { mutableStateOf(false) }
+    var showLyricsCandidatePicker by remember { mutableStateOf(false) }
+
     val lyricsVisible by remember {
-        derivedStateOf { selectedTab == PlayerSheetTab.LYRICS && sheetProgress > 0.02f }
+        derivedStateOf { sheetProgress > 0.02f || showImmersiveLyrics }
     }
     // Plegar la hoja la desplaza fuera de pantalla sin quitarla de la composición.
     if (lyricsVisible && AppSettings.keepScreenOnLyrics) {
@@ -463,9 +445,9 @@ fun PlayerScreen(
     var isLoadingSimilar by remember { mutableStateOf(false) }
     var similarLoadedForVideoId by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(currentVideoId, selectedTab) {
+    LaunchedEffect(currentVideoId, sheetProgress) {
         val item = currentMediaItem
-        if (selectedTab != PlayerSheetTab.SIMILAR || item == null) return@LaunchedEffect
+        if (sheetProgress <= 0.02f || item == null) return@LaunchedEffect
         if (similarLoadedForVideoId == item.mediaId) return@LaunchedEffect
 
         isLoadingSimilar = true
@@ -490,9 +472,9 @@ fun PlayerScreen(
     var isLoadingSimilarArtist by remember { mutableStateOf(false) }
     var similarArtistLoadedFor by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(currentArtistName, selectedTab) {
+    LaunchedEffect(currentArtistName, sheetProgress) {
         val artist = currentArtistName
-        if (selectedTab != PlayerSheetTab.SIMILAR || artist == null) return@LaunchedEffect
+        if (sheetProgress <= 0.02f || artist == null) return@LaunchedEffect
         if (similarArtistLoadedFor == artist) return@LaunchedEffect
 
         isLoadingSimilarArtist = true
@@ -509,16 +491,16 @@ fun PlayerScreen(
     val lyricsDuration = (duration / 1_000).toInt().takeIf { it > 0 }
     val lyricsTrack = currentVideoId to lyricsDuration
 
-    LaunchedEffect(lyricsTrack, selectedTab, lyricsRetryKey) {
-        val item = currentMediaItem
-        if (selectedTab != PlayerSheetTab.LYRICS || item == null) return@LaunchedEffect
+    LaunchedEffect(lyricsTrack, lyricsRetryKey) {
+        val item = currentMediaItem ?: return@LaunchedEffect
 
         if (lyricsLoadedFor != lyricsTrack || lyricsResult is LyricsResult.Error) lyricsResult = null
         lyricsResult = LyricsRepository.fetchLyrics(
             title = item.mediaMetadata.title?.toString().orEmpty(),
             artist = item.mediaMetadata.artist?.toString().orEmpty(),
             album = item.mediaMetadata.albumTitle?.toString(),
-            durationSeconds = lyricsDuration
+            durationSeconds = lyricsDuration,
+            videoId = item.mediaId
         )
         lyricsLoadedFor = lyricsTrack
     }
@@ -564,6 +546,9 @@ fun PlayerScreen(
 
     DisposableEffect(controller) {
         val listener = object : Player.Listener {
+            override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
+                inputCodec = PreviewFlacSource.inputCodec(tracks)
+            }
             override fun onIsPlayingChanged(isPlayingState: Boolean) {
                 isPlaying = isPlayingState
             }
@@ -584,6 +569,7 @@ fun PlayerScreen(
             }
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 currentMediaItem = mediaItem
+                inputCodec = PreviewFlacSource.inputCodec(controller.currentTracks)
                 duration = controller.duration.coerceAtLeast(0L)
                 // Registrar en historial de recientes al cambiar de canción (salvo en Modo Incógnito)
                 if (AppSettings.incognitoMode) return
@@ -626,7 +612,8 @@ fun PlayerScreen(
                 if (d > 0) duration = d
 
                 if (isPlaying) {
-                    delay(if (lyricsVisible) LYRICS_TICK_MS else PROGRESS_TICK_MS)
+                    val fastTick = lyricsVisible || lyricsForCurrentSong is LyricsResult.Synced
+                    delay(if (fastTick) LYRICS_TICK_MS else PROGRESS_TICK_MS)
                 } else {
                     snapshotFlow { isPlaying }.first { it }
                 }
@@ -854,6 +841,16 @@ fun PlayerScreen(
                         }
                     )
                     Spacer(modifier = Modifier.height(4.dp))
+                    if (PreviewFlacSource.enabled) {
+                        Text(
+                            text = inputCodec ?: "Códec por detectar",
+                            color = Color(0xFFB3B3B3),
+                            fontSize = 12.sp
+                        )
+                        flacDecisions[currentVideoId]?.let { decision ->
+                            Text(decision, color = Color(0xFFB3B3B3), fontSize = 12.sp)
+                        }
+                    }
                     Row(
                         modifier = Modifier.clickable(enabled = currentArtistName != null) {
                             coroutineScope.launch {
@@ -888,35 +885,12 @@ fun PlayerScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // --- FILA DE ACCIONES (solo íconos, sin cajas ni textos) ---
+            // --- ACCIONES PRINCIPALES: compartir y guardar la canción en una playlist ---
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly,
+                horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                PlayerActionIcon(
-                    icon = if (isFavorite) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
-                    label = "Guardar",
-                    tint = if (isFavorite) accentColor else Color.White,
-                    enabled = currentMediaItem != null,
-                    onClick = {
-                        val item = currentMediaItem ?: return@PlayerActionIcon
-                        val videoId = item.mediaId
-                        coroutineScope.launch {
-                            FavoritesStore.toggleFavorite(
-                                context,
-                                com.marco.nuvox.data.FavoriteSong(
-                                    videoId = videoId,
-                                    title = item.mediaMetadata.title?.toString() ?: "Desconocido",
-                                    artist = item.mediaMetadata.artist?.toString() ?: "Desconocido",
-                                    thumbnail = item.mediaMetadata.artworkUri?.toString() ?: "",
-                                    addedAt = System.currentTimeMillis()
-                                )
-                            )
-                        }
-                    }
-                )
-
                 PlayerActionIcon(
                     icon = Icons.Rounded.Share,
                     label = "Compartir",
@@ -924,48 +898,13 @@ fun PlayerScreen(
                     enabled = currentSongLink != null,
                     onClick = { shareCurrentSong() }
                 )
-
+                Spacer(modifier = Modifier.width(8.dp))
                 PlayerActionIcon(
-                    icon = if (currentDownload != null) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
-                    label = if (currentDownload != null) "Descargada" else "Descargar",
-                    tint = if (currentDownload != null) accentColor else Color.White,
-                    enabled = !isDownloading && currentMediaItem != null,
-                    loading = isDownloading,
-                    onClick = {
-                        val item = currentMediaItem ?: return@PlayerActionIcon
-                        val videoId = item.mediaId
-                        coroutineScope.launch {
-                            if (currentDownload != null) {
-                                deleteDownload(context, currentDownload)
-                            } else {
-                                downloadSong(
-                                    context,
-                                    SearchResult(
-                                        videoId = videoId,
-                                        title = item.mediaMetadata.title?.toString() ?: "Desconocido",
-                                        artist = item.mediaMetadata.artist?.toString() ?: "Desconocido",
-                                        duration = 0,
-                                        thumbnail = item.mediaMetadata.artworkUri?.toString() ?: "",
-                                        views = "",
-                                        durationText = "",
-                                        publishedTime = ""
-                                    )
-                                )
-                            }
-                        }
-                    }
-                )
-
-                PlayerActionIcon(
-                    icon = Icons.Rounded.AutoAwesome,
-                    label = "Mix",
+                    icon = Icons.Rounded.AddCircleOutline,
+                    label = "Agregar a playlist",
                     tint = Color.White,
                     enabled = currentMediaItem != null,
-                    onClick = {
-                        currentMediaItem?.let { startOriginalMix(it) }
-                        selectedTab = PlayerSheetTab.UP_NEXT
-                        snapSheet(1f)
-                    }
+                    onClick = { currentSongForPlaylist()?.let { songForPlaylist = it } }
                 )
             }
 
@@ -1129,33 +1068,13 @@ fun PlayerScreen(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // --- PREVIEW DE PESTAÑAS ---
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(sheetDragModifier)
-                    .padding(vertical = 8.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly
-            ) {
-                PlayerSheetTab.entries.forEach { tab ->
-                    Text(
-                        text = tab.previewLabel.uppercase(),
-                        color = Color.White.copy(alpha = 0.4f),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        letterSpacing = 1.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clickable {
-                                selectedTab = tab
-                                snapSheet(1f)
-                            }
-                    )
-                }
-            }
+            PlayerLyricsPeekCard(
+                lyrics = lyricsForCurrentSong,
+                positionMs = currentPosition,
+                cardTint = if (AppSettings.dynamicArtworkColor) dominantColor else Color(0xFF4A171B),
+                onOpenImmersive = { showImmersiveLyrics = true },
+                onOpenSheet = { snapSheet(1f) }
+            )
         }
 
         // --- HOJA "A CONTINUACIÓN / LETRA / SIMILARES" ---
@@ -1171,18 +1090,25 @@ fun PlayerScreen(
                 .background(Color(0xFF181818))
                 .statusBarsPadding()
                 .navigationBarsPadding()
-                .then(sheetDragModifier)
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterHorizontally)
-                        .width(36.dp)
-                        .height(4.dp)
-                        .clip(RoundedCornerShape(50))
-                        .background(Color.White.copy(alpha = 0.4f))
-                )
+                        .width(64.dp)
+                        .height(28.dp)
+                        .then(sheetDragModifier),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        Modifier
+                            .width(36.dp)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(Color.White.copy(alpha = 0.4f))
+                    )
+                }
                 Spacer(modifier = Modifier.height(8.dp))
 
                 SheetMiniPlayer(
@@ -1195,85 +1121,93 @@ fun PlayerScreen(
 
                 HorizontalDivider(color = Color.White.copy(alpha = 0.1f))
 
-                PrimaryTabRow(
-                    selectedTabIndex = selectedTab.ordinal,
-                    containerColor = Color.Transparent,
-                    contentColor = accentColor,
-                    modifier = Modifier.padding(horizontal = 8.dp)
-                ) {
-                    PlayerSheetTab.entries.forEach { tab ->
-                        Tab(
-                            selected = selectedTab == tab,
-                            onClick = { selectedTab = tab },
-                            text = {
-                                Text(
-                                    text = tab.label,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    letterSpacing = 0.5.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            },
-                            selectedContentColor = accentColor,
-                            unselectedContentColor = Color.White.copy(alpha = 0.4f)
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                when (selectedTab) {
-                    PlayerSheetTab.UP_NEXT -> UpNextTabContent(
-                        queueSongs = queueSongs,
-                        queueCurrentIndex = queueCurrentIndex,
-                        isPlaying = isPlaying,
-                        onSongClick = { index ->
-                            PlaybackQueue.playAt(index, controller, coroutineScope)
-                            snapSheet(0f)
-                        },
-                        onSaveQueueClick = { saveCurrentQueueAsPlaylist() },
-                        onMoveItem = { from, to -> PlaybackQueue.moveItem(from, to) },
-                        autoplayEnabled = autoplayEnabled,
-                        onAutoplayToggle = { PlaybackQueue.setAutoplayEnabled(it) },
-                        sourceTitle = sourcePlaylist?.title,
-                        onSourceClick = sourcePlaylist?.let { src ->
-                            { onPlaylistClick(src.playlistId, src.title, src.artist, src.thumbnail) }
-                        }
-                    )
-                    PlayerSheetTab.LYRICS -> LyricsTabContent(
-                        mediaItem = currentMediaItem,
-                        result = lyricsForCurrentSong,
-                        positionMs = currentPosition,
-                        onSeek = { ms ->
-                            controller.seekTo(ms)
-                            currentPosition = ms
-                        },
-                        onRetry = { lyricsRetryKey++ },
-                        onShare = { shareCurrentSong() }
-                    )
-                    PlayerSheetTab.SIMILAR -> SimilarTabContent(
-                        currentMediaItem = currentMediaItem,
-                        isLoading = isLoadingSimilar,
-                        songs = similarSongs,
-                        artistDetails = similarArtistDetails,
-                        isLoadingArtistDetails = isLoadingSimilarArtist,
-                        creditsInfo = creditsInfo,
-                        onOpenSongDetails = { showCreditsSheet = true },
-                        onArtistClick = { artist ->
-                            snapSheet(0f)
-                            onArtistClick(artist)
-                        },
-                        onAlbumClick = { bId, title, artist, thumb ->
-                            snapSheet(0f)
-                            onAlbumClick(bId, title, artist, thumb)
-                        },
-                        onSongClick = { list, index ->
-                            PlaybackQueue.playFrom(list, index, controller, coroutineScope)
-                        }
-                    )
-                }
+                PlayerScrollSections(
+                    modifier = Modifier.weight(1f),
+                    mediaItem = currentMediaItem,
+                    lyrics = lyricsForCurrentSong,
+                    positionMs = currentPosition,
+                    similarSongs = similarSongs,
+                    isLoadingSimilar = isLoadingSimilar,
+                    artistDetails = similarArtistDetails,
+                    isLoadingArtist = isLoadingSimilarArtist,
+                    onSeek = { ms ->
+                        controller.seekTo(ms)
+                        currentPosition = ms
+                    },
+                    onRetryLyrics = { lyricsRetryKey++ },
+                    onOpenLyrics = { showImmersiveLyrics = true },
+                    onOpenLyricsPicker = { showLyricsCandidatePicker = true },
+                    lyricsCardTint = if (AppSettings.dynamicArtworkColor) dominantColor else Color(0xFF4A171B),
+                    onArtistClick = { artist ->
+                        snapSheet(0f)
+                        onArtistClick(artist)
+                    },
+                    onAlbumClick = { bId, title, artist, thumb ->
+                        snapSheet(0f)
+                        onAlbumClick(bId, title, artist, thumb)
+                    },
+                    onPlaySimilar = { list, index -> PlaybackQueue.playFrom(list, index, controller, coroutineScope) },
+                    onAddToPlaylist = { songForPlaylist = it }
+                )
             }
+        }
+
+        // --- VISTA INMERSIVA DE LETRA ESTILO RECHORD + SELECTOR DE CANDIDATOS ---
+        AnimatedVisibility(
+            visible = showImmersiveLyrics,
+            enter = fadeIn(animationSpec = tween(220)),
+            exit = fadeOut(animationSpec = tween(180))
+        ) {
+            ReChordImmersiveLyricsOverlay(
+                videoId = currentVideoId,
+                title = currentMediaItem?.mediaMetadata?.title?.toString().orEmpty(),
+                artist = currentMediaItem?.mediaMetadata?.artist?.toString().orEmpty(),
+                artworkUrl = artworkUrl,
+                dominantColor = dominantColor,
+                accentColor = accentColor,
+                isPlaying = isPlaying,
+                positionMs = currentPosition,
+                durationMs = duration,
+                lyrics = lyricsForCurrentSong,
+                onPlayPause = {
+                    if (isPlaying) controller.pause() else controller.play()
+                },
+                onSeek = { ms ->
+                    controller.seekTo(ms)
+                    currentPosition = ms
+                },
+                onRetry = { lyricsRetryKey++ },
+                onOpenCandidatePicker = { showLyricsCandidatePicker = true },
+                onClose = { showImmersiveLyrics = false }
+            )
+        }
+
+        if (showLyricsCandidatePicker && currentMediaItem != null) {
+            val item = currentMediaItem!!
+            val itemTitle = item.mediaMetadata.title?.toString().orEmpty()
+            val itemArtist = item.mediaMetadata.artist?.toString().orEmpty()
+            val itemAlbum = item.mediaMetadata.albumTitle?.toString()
+            LyricsCandidatePickerDialog(
+                videoId = item.mediaId,
+                rawTitle = itemTitle,
+                rawArtist = itemArtist,
+                durationSeconds = lyricsDuration,
+                accentColor = accentColor,
+                onSelectCandidate = { candidate ->
+                    LyricsRepository.selectManualLyrics(
+                        videoId = item.mediaId,
+                        title = itemTitle,
+                        artist = itemArtist,
+                        album = itemAlbum,
+                        durationSeconds = lyricsDuration,
+                        chosen = candidate.result
+                    )
+                    lyricsResult = candidate.result
+                    lyricsLoadedFor = lyricsTrack
+                    showLyricsCandidatePicker = false
+                },
+                onDismiss = { showLyricsCandidatePicker = false }
+            )
         }
 
         // --- MENÚ DE 3 PUNTOS DEL REPRODUCTOR ---
@@ -1331,27 +1265,11 @@ fun PlayerScreen(
                         Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                     },
                     onAddToPlaylist = {
-                        val item = currentMediaItem ?: return@SongOverflowSheetContent
-                        songForPlaylist = queueSongs.getOrNull(queueCurrentIndex)
-                            ?.takeIf { it.videoId == item.mediaId }
-                            ?: SearchResult(
-                                videoId = item.mediaId,
-                                title = item.mediaMetadata.title?.toString() ?: "Desconocido",
-                                artist = item.mediaMetadata.artist?.toString() ?: "Desconocido",
-                                thumbnail = item.mediaMetadata.artworkUri?.toString().orEmpty(),
-                                duration = 0,
-                                durationText = "",
-                                publishedTime = "",
-                                views = ""
-                            )
-                    },
-                    onSaveMixToPlaylist = {
-                        currentMediaItem?.let { saveSongMixAsPlaylist(it) }
+                        currentSongForPlaylist()?.let { songForPlaylist = it }
                     },
                     onShare = { shareCurrentSong() },
                     onStartMix = {
                         currentMediaItem?.let { startOriginalMix(it) }
-                        selectedTab = PlayerSheetTab.UP_NEXT
                         snapSheet(1f)
                     },
                     onToggleFavorite = {
@@ -2104,7 +2022,6 @@ private fun SongOverflowSheetContent(
     onPlayNext: () -> Unit,
     onAddToQueue: () -> Unit,
     onAddToPlaylist: () -> Unit,
-    onSaveMixToPlaylist: () -> Unit,
     onShare: () -> Unit,
     onStartMix: () -> Unit,
     onToggleFavorite: () -> Unit,
@@ -2187,11 +2104,6 @@ private fun SongOverflowSheetContent(
                 onClick = { onPlayNext(); onDismiss() }
             )
             OverflowQuickPill(
-                icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
-                label = "Guardar mix",
-                onClick = { onSaveMixToPlaylist(); onDismiss() }
-            )
-            OverflowQuickPill(
                 icon = Icons.AutoMirrored.Rounded.Send,
                 label = "Compartir",
                 onClick = { onShare(); onDismiss() }
@@ -2236,11 +2148,6 @@ private fun SongOverflowSheetContent(
                 icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
                 label = "Agregar a playlist",
                 onClick = { onAddToPlaylist(); onDismiss() }
-            )
-            OverflowMenuItem(
-                icon = Icons.AutoMirrored.Rounded.QueueMusic,
-                label = "Guardar mix como playlist",
-                onClick = { onSaveMixToPlaylist(); onDismiss() }
             )
             OverflowMenuItem(
                 icon = Icons.Rounded.PushPin,
@@ -2706,6 +2613,382 @@ private fun AudioWaveIndicator(
                     .clip(RoundedCornerShape(2.dp))
                     .background(tint)
             )
+        }
+    }
+}
+
+@Composable
+private fun PlayerLyricsPeekCard(
+    lyrics: LyricsResult?,
+    positionMs: Long,
+    cardTint: Color,
+    onOpenImmersive: () -> Unit,
+    onOpenSheet: () -> Unit
+) {
+    val preview = when (lyrics) {
+        is LyricsResult.Synced -> {
+            val idx = LyricsRepository.currentLineIndex(lyrics.lines, positionMs + 220L)
+            when {
+                idx >= 0 -> lyrics.lines.getOrNull(idx)?.text?.takeIf { it.isNotBlank() } ?: "♪ • • •"
+                else -> lyrics.lines.firstOrNull { it.text.isNotBlank() }?.text
+            }
+        }
+        is LyricsResult.PlainOnly -> lyrics.text.lineSequence().firstOrNull { it.isNotBlank() }
+        is LyricsResult.NotFound -> "Tocar para buscar letra manualmente"
+        else -> null
+    }
+    val blendedBg = Color(
+        red = (cardTint.red * 0.42f + 0.08f).coerceIn(0f, 1f),
+        green = (cardTint.green * 0.42f + 0.06f).coerceIn(0f, 1f),
+        blue = (cardTint.blue * 0.42f + 0.08f).coerceIn(0f, 1f),
+        alpha = 0.94f
+    )
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp)
+            .clickable(onClick = onOpenImmersive),
+        shape = RoundedCornerShape(18.dp),
+        color = blendedBg
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = if (lyrics is LyricsResult.Synced) "Letra sincronizada" else "Letra",
+                        color = Color.White,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (lyrics is LyricsResult.Synced) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = Color.White.copy(alpha = 0.16f)
+                        ) {
+                            Text(
+                                text = "EN VIVO",
+                                color = Color.White,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+                if (!preview.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(5.dp))
+                    Text(
+                        preview,
+                        color = Color.White.copy(alpha = 0.86f),
+                        fontSize = 14.sp,
+                        fontWeight = if (lyrics is LyricsResult.Synced) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            IconButton(onClick = onOpenSheet, modifier = Modifier.size(38.dp)) {
+                Icon(Icons.Rounded.Translate, contentDescription = "Abrir hoja de letra y similares", tint = Color.White)
+            }
+            IconButton(onClick = onOpenImmersive, modifier = Modifier.size(38.dp)) {
+                Icon(Icons.Rounded.OpenInFull, contentDescription = "Abrir letra inmersiva", tint = Color.White)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlayerScrollSections(
+    modifier: Modifier = Modifier,
+    mediaItem: MediaItem?,
+    lyrics: LyricsResult?,
+    positionMs: Long,
+    similarSongs: List<SearchResult>,
+    isLoadingSimilar: Boolean,
+    artistDetails: ArtistDetails?,
+    isLoadingArtist: Boolean,
+    onSeek: (Long) -> Unit,
+    onRetryLyrics: () -> Unit,
+    onOpenLyrics: () -> Unit,
+    onOpenLyricsPicker: () -> Unit,
+    lyricsCardTint: Color,
+    onArtistClick: (String) -> Unit,
+    onAlbumClick: (String, String, String, String) -> Unit,
+    onPlaySimilar: (List<SearchResult>, Int) -> Unit,
+    onAddToPlaylist: (SearchResult) -> Unit
+) {
+    val artistName = mediaItem?.mediaMetadata?.artist?.toString().orEmpty()
+    val title = mediaItem?.mediaMetadata?.title?.toString().orEmpty()
+    val accent = Color(AppSettings.accentColorHex)
+
+    LazyColumn(
+        modifier = modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 36.dp),
+        verticalArrangement = Arrangement.spacedBy(22.dp)
+    ) {
+        item(key = "lyrics_$title") {
+            PlayerLyricsScrollSection(
+                title = title,
+                artist = artistName,
+                lyrics = lyrics,
+                positionMs = positionMs,
+                cardTint = lyricsCardTint,
+                onSeek = onSeek,
+                onRetry = onRetryLyrics,
+                onOpenLyrics = onOpenLyrics,
+                onOpenLyricsPicker = onOpenLyricsPicker
+            )
+        }
+
+        item(key = "artist_$artistName") {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Explorar artista", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xFF242424))
+                        .clickable(enabled = artistName.isNotBlank()) { onArtistClick(artistName) }
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    AsyncImage(
+                        model = artistDetails?.thumbnail
+                            ?: mediaItem?.mediaMetadata?.artworkUri?.toString().orEmpty(),
+                        contentDescription = artistName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.size(52.dp).clip(CircleShape).background(Color.DarkGray)
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(artistName.ifBlank { "Artista" }, color = Color.White, fontWeight = FontWeight.Bold)
+                        Text(
+                            when {
+                                isLoadingArtist -> "Cargando información del artista…"
+                                !artistDetails?.subscriberCount.isNullOrBlank() -> "${artistDetails?.subscriberCount} suscriptores"
+                                !artistDetails?.bio.isNullOrBlank() -> artistDetails?.bio.orEmpty().take(110)
+                                else -> "Ver perfil del artista"
+                            },
+                            color = Color(0xFFB3B3B3),
+                            fontSize = 12.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Icon(Icons.Rounded.ChevronRight, contentDescription = "Abrir artista", tint = Color.White)
+                }
+                artistDetails?.albums?.takeIf { it.isNotEmpty() }?.let { albums ->
+                    Text("Álbumes", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        items(albums.take(8), key = { it.browseId }) { album ->
+                            Column(
+                                modifier = Modifier
+                                    .width(126.dp)
+                                    .clickable { onAlbumClick(album.browseId, album.title, artistName, album.thumbnail) }
+                            ) {
+                                AsyncImage(
+                                    model = album.thumbnail,
+                                    contentDescription = album.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.size(126.dp).clip(RoundedCornerShape(9.dp)).background(Color.DarkGray)
+                                )
+                                Spacer(modifier = Modifier.height(5.dp))
+                                Text(album.title, color = Color.White, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item(key = "similar_songs_$title") {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Similares", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    if (isLoadingSimilar && similarSongs.isEmpty()) {
+                        CircularProgressIndicator(color = accent, modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                    }
+                }
+                if (similarSongs.isEmpty() && !isLoadingSimilar) {
+                    Text("Todavía no hay recomendaciones para mostrar.", color = Color(0xFFB3B3B3), fontSize = 13.sp)
+                } else {
+                    similarSongs.take(10).forEachIndexed { index, song ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onPlaySimilar(similarSongs, index) }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            AsyncImage(
+                                model = song.thumbnail,
+                                contentDescription = song.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.size(46.dp).clip(RoundedCornerShape(6.dp)).background(Color.DarkGray)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(song.title, color = Color.White, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(song.artist, color = Color(0xFFB3B3B3), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            IconButton(onClick = { onAddToPlaylist(song) }, modifier = Modifier.size(40.dp)) {
+                                Icon(Icons.Rounded.AddCircleOutline, contentDescription = "Agregar ${song.title} a playlist", tint = Color.White)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+    }
+}
+
+@Composable
+private fun PlayerLyricsScrollSection(
+    title: String,
+    artist: String,
+    lyrics: LyricsResult?,
+    positionMs: Long,
+    cardTint: Color,
+    onSeek: (Long) -> Unit,
+    onRetry: () -> Unit,
+    onOpenLyrics: () -> Unit,
+    onOpenLyricsPicker: () -> Unit
+) {
+    val context = LocalContext.current
+    val translator = remember(context) { androidLyricsTranslator(context) }
+    var controlsVisible by remember(title, artist) { mutableStateOf(false) }
+    var mode by remember(title, artist) { mutableStateOf(LyricsDisplayMode.ORIGINAL) }
+    var source by remember(title, artist) { mutableStateOf<String?>(null) }
+    var target by rememberSaveable { mutableStateOf("es") }
+    var retry by remember(title, artist) { mutableIntStateOf(0) }
+    val hasLyrics = lyrics is LyricsResult.Synced || lyrics is LyricsResult.PlainOnly
+    val translationResult = rememberLyricsTranslationResult(
+        translator, "$title|$artist", lyrics, source, target, hasLyrics && mode != LyricsDisplayMode.ORIGINAL, retry
+    )
+    val translation = (translationResult as? LyricsTranslationResult.Ready)?.translation
+
+    val cardBg = Color(
+        red = (cardTint.red * 0.42f + 0.08f).coerceIn(0f, 1f),
+        green = (cardTint.green * 0.42f + 0.06f).coerceIn(0f, 1f),
+        blue = (cardTint.blue * 0.42f + 0.08f).coerceIn(0f, 1f),
+        alpha = 0.96f
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(cardBg)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Letra", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                Text("$title · $artist", color = Color.White.copy(alpha = 0.68f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            IconButton(onClick = onOpenLyricsPicker, modifier = Modifier.size(36.dp)) {
+                Icon(Icons.Rounded.ManageSearch, contentDescription = "Elegir otra letra", tint = Color.White, modifier = Modifier.size(20.dp))
+            }
+            TextButton(onClick = { controlsVisible = !controlsVisible }, enabled = hasLyrics) {
+                Icon(Icons.Rounded.Translate, contentDescription = null, tint = Color.White, modifier = Modifier.size(17.dp))
+                Spacer(modifier = Modifier.width(5.dp))
+                Text("Traducir", color = Color.White, fontSize = 12.sp)
+            }
+        }
+        if (controlsVisible && hasLyrics) {
+            LyricsTranslationControls(
+                translator.languages, mode, source, target, translationResult,
+                onMode = { mode = it },
+                onSource = { source = it },
+                onTarget = { target = it },
+                onRetry = { retry++ }
+            )
+        }
+
+        when (lyrics) {
+            null -> Text("Cargando letra…", color = Color.White.copy(alpha = 0.75f), fontSize = 14.sp)
+            is LyricsResult.NotFound -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("No se encontró una letra automática para esta versión.", color = Color.White.copy(alpha = 0.75f), fontSize = 14.sp)
+                TextButton(onClick = onOpenLyricsPicker) {
+                    Icon(Icons.Rounded.Search, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Buscar letra manualmente", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            }
+            is LyricsResult.Error -> Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("No se pudo cargar la letra.", color = Color.White.copy(alpha = 0.75f), fontSize = 14.sp, modifier = Modifier.weight(1f))
+                TextButton(onClick = onRetry) { Text("Reintentar", color = Color.White) }
+            }
+            is LyricsResult.PlainOnly -> {
+                val lines = lyrics.text.lines().filter { it.isNotBlank() }
+                val shown = lines.indices.take(5)
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.clickable(onClick = onOpenLyrics)
+                ) {
+                    shown.forEach { index ->
+                        Text(
+                            translation?.displayLine(lines[index], index, mode) ?: lines[index],
+                            color = Color.White.copy(alpha = 0.90f),
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            lineHeight = 22.sp
+                        )
+                    }
+                }
+            }
+            is LyricsResult.Synced -> {
+                val currentIndex = if (lyrics.lines.isEmpty()) -1 else
+                    LyricsRepository.currentLineIndex(lyrics.lines, positionMs + 220L).coerceIn(0, lyrics.lines.lastIndex)
+                val indexes = if (currentIndex < 0) emptyList() else
+                    ((currentIndex - 1).coerceAtLeast(0)..(currentIndex + 3).coerceAtMost(lyrics.lines.lastIndex)).toList()
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (indexes.isEmpty()) {
+                        Text("♪ • • •", color = Color.White.copy(alpha = 0.75f), fontSize = 16.sp)
+                    }
+                    indexes.forEach { index ->
+                        val isCurrent = index == currentIndex
+                        Text(
+                            (translation?.displayLine(lyrics.lines[index].text, index, mode) ?: lyrics.lines[index].text).ifBlank { "♪ • • •" },
+                            color = if (isCurrent) Color.White else Color.White.copy(alpha = 0.55f),
+                            fontSize = if (isCurrent) 18.sp else 15.sp,
+                            fontWeight = if (isCurrent) FontWeight.ExtraBold else FontWeight.Medium,
+                            lineHeight = 24.sp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { onSeek(lyrics.lines[index].timeMs) }
+                                .padding(vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (hasLyrics) {
+                TextButton(onClick = onOpenLyrics) {
+                    Icon(Icons.Rounded.OpenInFull, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Abrir letra interactiva", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            } else if (lyrics == null) {
+                TextButton(onClick = onRetry) { Text("Reintentar", color = Color.White) }
+            }
+            TextButton(onClick = onOpenLyricsPicker) {
+                Text("Otra letra", color = Color.White.copy(alpha = 0.88f), fontSize = 12.sp)
+            }
         }
     }
 }

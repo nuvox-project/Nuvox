@@ -20,12 +20,16 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import com.marco.nuvox.data.UpdatePlatform
 import com.marco.nuvox.ui.StartupUpdateNotice
+import com.marco.nuvox.ui.WelcomeCoverScreen
+import com.marco.nuvox.ui.nuvoxTubeWelcomeConfig
+import com.marco.nuvox.ui.shouldShowWelcomeCover
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -55,7 +59,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.core.graphics.drawable.toBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -238,6 +244,23 @@ fun NuvoxTubeApp(
     var linkError by remember { mutableStateOf<String?>(null) }
     var showLinkTools by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    val tubeSettings = remember(context) { TubeSettings(context) }
+    var showWelcomeCover by remember {
+        mutableStateOf(
+            shouldShowWelcomeCover(
+                hasSeen = tubeSettings.hasSeenWelcomeCover,
+                showOnStartup = tubeSettings.showWelcomeOnStartup
+            )
+        )
+    }
+    var welcomeShowOnStartup by remember { mutableStateOf(tubeSettings.showWelcomeOnStartup) }
+    val dismissWelcomeCover: () -> Unit = {
+        tubeSettings.updateWelcomeCover(
+            hasSeen = true,
+            showOnStartup = welcomeShowOnStartup
+        )
+        showWelcomeCover = false
+    }
 
     LaunchedEffect(externalRequest, isInPictureInPicture, playerController) {
         val request = externalRequest ?: return@LaunchedEffect
@@ -783,6 +806,11 @@ fun NuvoxTubeApp(
             onSyncAccount = { viewModel.syncAccount() },
             onRemoveAccount = viewModel::removeAccount,
             onLogout = viewModel::logout,
+            onShowWelcomeCover = {
+                showSettings = false
+                welcomeShowOnStartup = tubeSettings.showWelcomeOnStartup
+                showWelcomeCover = true
+            },
             onClose = { showSettings = false }
         )
     }
@@ -791,6 +819,28 @@ fun NuvoxTubeApp(
         TubeLoginScreen(
             onLoginSuccess = viewModel::onLoginCompleted,
             onClose = viewModel::closeLogin
+        )
+    }
+    if (showWelcomeCover && !isInPictureInPicture) {
+        BackHandler { dismissWelcomeCover() }
+        val appIcon = remember(context) {
+            context.applicationInfo.loadIcon(context.packageManager).toBitmap(192, 192).asImageBitmap()
+        }
+        WelcomeCoverScreen(
+            config = remember { nuvoxTubeWelcomeConfig(BuildConfig.VERSION_NAME) },
+            logo = {
+                Image(
+                    bitmap = appIcon,
+                    contentDescription = "Logo de NuvoxTube",
+                    modifier = Modifier
+                        .size(64.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                )
+            },
+            showOnStartup = welcomeShowOnStartup,
+            onShowOnStartupChange = { welcomeShowOnStartup = it },
+            onPrimaryAction = dismissWelcomeCover,
+            modifier = Modifier.fillMaxSize()
         )
     }
 }

@@ -17,6 +17,12 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import com.marco.nuvox.player.SmartPlaylistsProvider
 import com.marco.nuvox.player.SimilarSongsEngine
+import com.marco.nuvox.player.AudioQualityInfo
+import com.marco.nuvox.player.HiFiAudioResolver
+import com.marco.nuvox.player.HiFiMirrorProbeResult
+import com.marco.nuvox.player.HiFiTrackRequest
+import com.marco.nuvox.data.AudioContainerFormat
+import com.marco.nuvox.data.AudioContainerInspector
 import com.marco.nuvox.data.PlayStatsStore
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -26,6 +32,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.hoverable
@@ -92,6 +99,7 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Home
@@ -112,13 +120,20 @@ import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material3.AlertDialog
+import com.marco.nuvox.data.ImportTrack
+import com.marco.nuvox.data.MediaImportPreview
+import com.marco.nuvox.data.MediaLinkImporter
 import com.marco.nuvox.data.SpotifyPlaylistImporter
 import com.marco.nuvox.data.UpdatePlatform
 import com.marco.nuvox.ui.PlaylistImportDialog
 import com.marco.nuvox.ui.StartupUpdateNotice
+import com.marco.nuvox.ui.WelcomeCoverScreen
+import com.marco.nuvox.ui.nuvoxDesktopWelcomeConfig
+import com.marco.nuvox.ui.shouldShowWelcomeCover
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -158,6 +173,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.structuralEqualityPolicy
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
@@ -260,6 +276,8 @@ import com.marco.nuvox.player.LyricsResult
 import com.marco.nuvox.player.LyricsDisplayMode
 import com.marco.nuvox.player.LyricsTranslationResult
 import com.marco.nuvox.player.TranslatedLyrics
+import com.marco.nuvox.player.sourceLabel
+import com.marco.nuvox.player.syncGranularity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1116,8 +1134,8 @@ fun main() {
             recordDesktopDiagnostic("Cierre de Nuvox Desktop")
             exitApplication()
         }
-        LaunchedEffect(player, DesktopLayoutPreferences.preamp, DesktopLayoutPreferences.normalizeVolume) {
-            player.applyAudioFilters()
+        LaunchedEffect(player, DesktopLayoutPreferences.normalizeVolume) {
+            player.applyAudioFilters(immediate = true)
         }
         LaunchedEffect(DesktopLayoutPreferences.imageCacheMiB) {
             updateDesktopImageCacheLimit(DesktopLayoutPreferences.imageCacheMiB)
@@ -1350,6 +1368,43 @@ internal class DownloadsController(private val scope: CoroutineScope) {
         private set
     var notice by mutableStateOf<Notice?>(null)
         private set
+
+    private val batchCoordinator = BatchDownloadCoordinator(appScope, maxConcurrency = 3)
+    val batchState: StateFlow<BatchDownloadState> = batchCoordinator.state
+
+    fun startLinkBatchDownload(
+        preview: MediaImportPreview,
+        selectedTracks: List<ImportTrack>,
+        saveInSubfolder: Boolean
+    ) {
+        val folder = DesktopPreferences.audioDownloads
+        val quality = DesktopPreferences.audioQuality
+        batchCoordinator.startBatch(
+            title = preview.title,
+            playlistId = preview.sourceId,
+            playlistThumbnail = preview.thumbnail.takeIf { it.isNotBlank() },
+            tracks = selectedTracks,
+            baseFolder = folder,
+            saveInSubfolder = saveInSubfolder,
+            quality = quality,
+            onTrackDownloaded = { downloaded ->
+                DownloadsStore.addDownload(dataDir, downloaded)
+            }
+        )
+        notice = Notice("Iniciando descarga de ${selectedTracks.size} canciones de «${preview.title}».", false)
+    }
+
+    fun cancelBatchDownload() {
+        batchCoordinator.cancelBatch()
+    }
+
+    fun retryFailedBatchDownloads() {
+        batchCoordinator.retryFailed()
+    }
+
+    fun dismissBatchSummary() {
+        batchCoordinator.dismissSummary()
+    }
 
     init {
         scope.launch {
@@ -2150,12 +2205,44 @@ internal class PlayerController(private val scope: CoroutineScope) {
     private val lyricsSettings by lazy { com.marco.nuvox.data.KeyValueStores.get(dataDir, "desktop_lyrics_offsets") }
     var syncedLyricsVisible = false
 
-    fun lyricsOffsetMs(videoId: String): Long =
-        lyricsSettings.getString(videoId)?.toLongOrNull() ?: DesktopPreferences.lyricsOffsetMs
+    @Volatile private var anchorPositionMs: Long = 0L
+    @Volatile private var anchorMonoNanos: Long = System.nanoTime()
+    @Volatile private var anchorPlaying: Boolean = false
+    @Volatile private var anchorSpeed: Float = 1f
+
+    private fun updatePositionAnchor(posMs: Long, playing: Boolean, sampledAtNanos: Long = System.nanoTime()) {
+        anchorPositionMs = posMs.coerceAtLeast(0L)
+        anchorMonoNanos = sampledAtNanos
+        anchorPlaying = playing
+        anchorSpeed = playbackSpeed
+    }
+
+    /** Posición interpolada suavemente con System.nanoTime() para barrido sílaba a sílaba a 60 fps. */
+    fun smoothPositionMs(): Long {
+        val base = anchorPositionMs
+        if (!anchorPlaying || loading || isCurrentLive) return base
+        val elapsedMs = ((System.nanoTime() - anchorMonoNanos) / 1_000_000.0 * anchorSpeed)
+            .toLong()
+            .coerceAtLeast(0L)
+        val interpolated = base + elapsedMs
+        val maxLen = lengthMs
+        return if (maxLen > 0L) interpolated.coerceAtMost(maxLen) else interpolated
+    }
+
+    fun lyricsOffsetMs(videoId: String): Long {
+        val cleanId = videoId.trim()
+        if (cleanId.isNotEmpty() && DesktopPreferences.trackLyricsOffsets.containsKey(cleanId)) {
+            return DesktopPreferences.lyricsOffsetForTrack(cleanId)
+        }
+        return lyricsSettings.getString(cleanId)?.toLongOrNull() ?: DesktopPreferences.lyricsOffsetForTrack(cleanId)
+    }
 
     fun saveLyricsOffset(videoId: String, offsetMs: Long): Boolean = try {
-        lyricsSettings.edit {
-            if (offsetMs == DesktopPreferences.lyricsOffsetMs) remove(videoId) else putString(videoId, offsetMs.toString())
+        DesktopPreferences.updateTrackLyricsOffset(videoId, offsetMs)
+        runCatching {
+            if (lyricsSettings.getString(videoId) != null) {
+                lyricsSettings.edit { remove(videoId) }
+            }
         }
         true
     } catch (_: java.io.IOException) {
@@ -2163,57 +2250,90 @@ internal class PlayerController(private val scope: CoroutineScope) {
         false
     }
 
-    val equalizerPresets = if (player == null) emptyList() else desktopEqualizerPresets.keys.toList()
-    var equalizerPreset by mutableStateOf(audioSettings.getString("equalizer")?.takeIf { it in equalizerPresets })
-        private set
-    private var customBands by mutableStateOf(audioSettings.getString("equalizerBands")
-        ?.split(',')?.mapNotNull(String::toFloatOrNull)?.takeIf {
-            it.size == desktopEqualizerFrequencies.size && it.all { gain -> gain in -18f..18f }
-        })
-    val equalizerBands: List<Float>
-        get() = customBands ?: desktopEqualizerPresets[equalizerPreset] ?: List(desktopEqualizerFrequencies.size) { 0f }
+    val equalizerAvailable: Boolean get() = player != null
+    private var filterJob: Job? = null
 
-    fun applyAudioFilters() {
-        val filter = desktopAudioFilters(equalizerBands, DesktopLayoutPreferences.preamp,
-            DesktopLayoutPreferences.normalizeVolume)
+    init {
+        runCatching {
+            DesktopPreferences.migrateLegacyEqualizerIfNeeded(
+                legacyAudioStore = audioSettings,
+                legacyLayoutStore = com.marco.nuvox.data.KeyValueStores.get(dataDir, "desktop_layout")
+            )
+        }
+    }
+
+    fun applyAudioFilters(immediate: Boolean = false) {
         val engine = player ?: return
-        scope.launch {
+        filterJob?.cancel()
+        filterJob = scope.launch {
+            if (!immediate) delay(50L)
+            val filter = desktopAudioFilters(
+                state = DesktopPreferences.equalizerState,
+                normalize = DesktopLayoutPreferences.normalizeVolume
+            )
             if (!withContext(audioDispatcher) { engine.setEqualizer(filter) }) {
                 message = "El motor de audio no pudo aplicar los filtros."
-                recordDesktopDiagnostic("libmpv rechazó los filtros de audio")
+                recordDesktopDiagnostic("libmpv rechazó los filtros de audio: $filter")
             }
         }
     }
 
-    fun setEqualizerBand(index: Int, gain: Float) {
-        val bands = equalizerBands.toMutableList().apply { this[index] = gain }
+    private fun updateEqualizerSetting(immediate: Boolean, update: () -> Unit) {
         try {
-            audioSettings.edit {
-                putString("equalizerBands", bands.joinToString(","))
-                remove("equalizer")
-            }
-            customBands = bands
-            equalizerPreset = null
-            applyAudioFilters()
+            update()
+            applyAudioFilters(immediate = immediate)
         } catch (_: java.io.IOException) {
-            message = "No se pudo guardar el ajuste del ecualizador."
-        }
-    }
-
-    fun selectEqualizer(name: String?) {
-        val preset = name?.takeIf { it in equalizerPresets }
-        try {
-            audioSettings.edit {
-                if (preset == null) remove("equalizer") else putString("equalizer", preset)
-                remove("equalizerBands")
-            }
-            equalizerPreset = preset
-            customBands = null
-            applyAudioFilters()
-        } catch (e: java.io.IOException) {
             val error = "No se pudo guardar el ajuste del ecualizador."
             if (message != error) message = error
         }
+    }
+
+    fun setEqualizerEnabled(enabled: Boolean) = updateEqualizerSetting(immediate = true) {
+        DesktopPreferences.updateEqualizerEnabled(enabled)
+    }
+
+    fun selectEqualizerPreset(presetId: String) = updateEqualizerSetting(immediate = true) {
+        DesktopPreferences.selectEqualizerPreset(presetId)
+    }
+
+    fun setEqualizerBand(index: Int, gain: Float) = updateEqualizerSetting(immediate = false) {
+        DesktopPreferences.updateEqualizerBand(index, gain)
+    }
+
+    fun setEqualizerPreamp(preampDb: Float) = updateEqualizerSetting(immediate = false) {
+        DesktopPreferences.updateEqualizerPreamp(preampDb)
+    }
+
+    fun setEqualizerAutoPreamp(enabled: Boolean) = updateEqualizerSetting(immediate = true) {
+        DesktopPreferences.updateEqualizerAutoPreamp(enabled)
+    }
+
+    fun setEqualizerBassBoost(gainDb: Float) = updateEqualizerSetting(immediate = false) {
+        DesktopPreferences.updateEqualizerBassBoost(gainDb)
+    }
+
+    fun setEqualizerStereoWidth(width: Float) = updateEqualizerSetting(immediate = false) {
+        DesktopPreferences.updateEqualizerStereoWidth(width)
+    }
+
+    fun setVocalAttenuation(enabled: Boolean) = updateEqualizerSetting(immediate = true) {
+        DesktopPreferences.updateEqualizerVocalAttenuation(enabled)
+    }
+
+    fun saveEqualizerProfile(name: String) = updateEqualizerSetting(immediate = false) {
+        DesktopPreferences.saveCustomEqualizerProfile(name)
+    }
+
+    fun renameEqualizerProfile(id: String, newName: String) = updateEqualizerSetting(immediate = false) {
+        DesktopPreferences.renameCustomEqualizerProfile(id, newName)
+    }
+
+    fun deleteEqualizerProfile(id: String) = updateEqualizerSetting(immediate = false) {
+        DesktopPreferences.deleteCustomEqualizerProfile(id)
+    }
+
+    fun resetEqualizer() = updateEqualizerSetting(immediate = true) {
+        DesktopPreferences.resetEqualizer()
     }
 
     var current by mutableStateOf<Song?>(null)
@@ -2264,6 +2384,33 @@ internal class PlayerController(private val scope: CoroutineScope) {
     private var usingLocal = false
     private var localFailedFor: String? = null
 
+    // Motor HiFi FLAC con failover automático y telemetría real en vivo desde libmpv.
+    private val hifiResolver = HiFiAudioResolver(
+        customMirrorUrlProvider = { DesktopPreferences.customHiFiMirrorUrl }
+    )
+    private var usingHiFi = false
+    private var hiFiFailedFor: String? = null
+
+    suspend fun probeHiFiMirror(url: String): HiFiMirrorProbeResult =
+        hifiResolver.probeMirror(url)
+
+    suspend fun refreshHiFiMirrors(): Int {
+        hifiResolver.clearCache()
+        hiFiFailedFor = null
+        return hifiResolver.refreshMirrors(forceRemoteFetch = true).size
+    }
+
+    fun onCustomHiFiMirrorChanged() {
+        hifiResolver.clearCache()
+        hifiResolver.clearMirrorCooldowns()
+        hiFiFailedFor = null
+    }
+    private var baseAudioQualityInfo: AudioQualityInfo? = null
+    var audioQualityInfo by mutableStateOf<AudioQualityInfo?>(null)
+        private set
+    var liveAudioTelemetry by mutableStateOf(LiveAudioTelemetry())
+        private set
+
     // Temporizador de sueño: hora (epoch ms) en que se va a pausar, o modo "al terminar este tema".
     var sleepEndsAt by mutableStateOf<Long?>(null)
         private set
@@ -2293,6 +2440,7 @@ internal class PlayerController(private val scope: CoroutineScope) {
     fun setSpeed(speed: Float) {
         val clean = speed.coerceIn(0.5f, 2.5f)
         playbackSpeed = clean
+        updatePositionAnchor(smoothPositionMs(), isPlaying)
         audioCommand { setSpeed(clean) }
     }
 
@@ -2310,7 +2458,12 @@ internal class PlayerController(private val scope: CoroutineScope) {
     private suspend fun monitorPlayback(p: MpvPlayer) {
         var ready = false
         while (currentCoroutineContext().isActive) {
-            val poll = p.pollPlayback(ready, DesktopSponsorBlock.selectedSegments(segments), DesktopSponsorBlock.enabled)
+            val poll = p.pollPlayback(
+                ready = ready,
+                segments = DesktopSponsorBlock.selectedSegments(segments),
+                sponsorBlockEnabled = DesktopSponsorBlock.enabled,
+                measureAudioTelemetry = true
+            )
             when (poll.event) {
                 MpvPlayer.Event.READY -> {
                     ready = true
@@ -2338,14 +2491,29 @@ internal class PlayerController(private val scope: CoroutineScope) {
                 val wasPlaying = isPlaying
                 isPlaying = !status.paused && !status.buffering
                 if (isPlaying != wasPlaying) trackListening(isPlaying)
+                val telemetry = LiveAudioTelemetry.fromMpvStatus(status)
+                liveAudioTelemetry = telemetry
+                if (telemetry.audioCodecName != null || telemetry.audioSampleRateHz != null || telemetry.audioBitrateKbps != null) {
+                    audioQualityInfo = AudioQualityInfo.mergeWithLiveDecoder(
+                        base = baseAudioQualityInfo,
+                        liveCodec = telemetry.audioCodecName,
+                        liveSampleRateHz = telemetry.audioSampleRateHz,
+                        liveBitDepth = inferBitDepthFromMpvFormat(telemetry.audioFormat),
+                        liveBitrateKbps = telemetry.audioBitrateKbps,
+                        liveChannels = telemetry.audioChannelCount,
+                        defaultSourceName = if (usingLocal) "Archivo local" else "YouTube Music"
+                    )
+                }
                 if (!usingLocal && (status.isLive || status.partiallySeekable)) {
                     isCurrentLive = true
                 }
                 if (isCurrentLive || current?.isLiveStream == true) {
                     positionMs = 0L
                     lengthMs = 0L
+                    updatePositionAnchor(0L, false, status.sampledAtNanos)
                 } else {
                     positionMs = status.positionMs
+                    updatePositionAnchor(status.positionMs, isPlaying, status.sampledAtNanos)
                     if (status.durationMs > 0) lengthMs = status.durationMs
                     saveCurrentEpisodeProgress(force = wasPlaying && !isPlaying)
                 }
@@ -2514,17 +2682,49 @@ internal class PlayerController(private val scope: CoroutineScope) {
         isCurrentLive = song.isLiveStream
         if (song.isLiveStream) pendingStartSeekMs = 0L
         positionMs = pendingStartSeekMs
+        updatePositionAnchor(pendingStartSeekMs, false)
         lengthMs = if (song.isLiveStream) 0L else song.durationSec * 1000L
+        liveAudioTelemetry = LiveAudioTelemetry()
+        baseAudioQualityInfo = null
+        audioQualityInfo = null
+        usingHiFi = false
         job?.cancel()
         if (player == null) return
         job = scope.launch {
             // Si la canción está descargada y el archivo existe, suena el archivo local (anda sin internet).
             val local: String? = if (localFailedFor == song.videoId) null else localPathOf?.invoke(song.videoId)
+            var initialQuality: AudioQualityInfo? = null
+            var resolvedHiFi = false
             val url: String? = if (local != null) {
+                initialQuality = withContext(Dispatchers.IO) { inspectLocalFileQuality(File(local)) }
                 null
             } else {
                 try {
-                    YTMusicApi.getAudioUrl(song.videoId, DesktopPreferences.audioQuality)
+                    val allowHiFi = DesktopPreferences.preferHiFiFlac &&
+                        !song.isLiveStream &&
+                        !song.isPodcastEpisode &&
+                        hiFiFailedFor != song.videoId
+                    if (allowHiFi) {
+                        val resolved = hifiResolver.resolve(
+                            request = HiFiTrackRequest(
+                                videoId = song.videoId,
+                                title = song.title,
+                                artist = song.artist,
+                                durationSec = song.durationSec
+                            ),
+                            preferHiFi = true,
+                            fallbackQuality = DesktopPreferences.audioQuality
+                        )
+                        initialQuality = resolved?.quality
+                        resolvedHiFi = resolved != null && !resolved.isFallback
+                        resolved?.url
+                    } else {
+                        val ytUrl = YTMusicApi.getAudioUrl(song.videoId, DesktopPreferences.audioQuality)
+                        if (ytUrl != null) {
+                            initialQuality = AudioQualityInfo.fromYouTubeStreamUrl(ytUrl)
+                        }
+                        ytUrl
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -2539,6 +2739,9 @@ internal class PlayerController(private val scope: CoroutineScope) {
                 return@launch
             }
             usingLocal = local != null
+            usingHiFi = !usingLocal && resolvedHiFi
+            baseAudioQualityInfo = initialQuality
+            audioQualityInfo = initialQuality
             val liveStream = !usingLocal && (song.isLiveStream || YTMusicApi.isLiveStreamUrl(input))
             if (liveStream) {
                 isCurrentLive = true
@@ -2566,12 +2769,56 @@ internal class PlayerController(private val scope: CoroutineScope) {
         }
     }
 
+    private fun inspectLocalFileQuality(file: File): AudioQualityInfo {
+        val detected = AudioContainerInspector.detect(file)
+        if (detected == AudioContainerFormat.FLAC) {
+            val header = runCatching {
+                file.inputStream().use { input ->
+                    val buf = ByteArray(42)
+                    val read = input.read(buf)
+                    if (read > 0) buf.copyOf(read) else ByteArray(0)
+                }
+            }.getOrDefault(ByteArray(0))
+            val info = AudioQualityInfo.parseFlacStreamInfo(header)
+            if (info != null) {
+                return AudioQualityInfo.classify(
+                    codec = "FLAC",
+                    sampleRateHz = info.sampleRateHz,
+                    bitDepth = info.bitDepth,
+                    channels = info.channels,
+                    sourceName = "Archivo local",
+                    isVerifiedLossless = true
+                )
+            }
+        }
+        val codec = when (detected) {
+            AudioContainerFormat.WEBM, AudioContainerFormat.OGG -> "OPUS"
+            AudioContainerFormat.M4A, AudioContainerFormat.AAC -> "AAC"
+            AudioContainerFormat.MP3 -> "MP3"
+            AudioContainerFormat.WAV -> "PCM"
+            AudioContainerFormat.FLAC -> "FLAC"
+            null -> "AUDIO"
+        }
+        return AudioQualityInfo.classify(
+            codec = codec,
+            sourceName = "Archivo local",
+            isVerifiedLossless = false
+        )
+    }
+
     private fun onStreamError() {
         val song = current ?: return
         if (usingLocal) {
             // El archivo descargado falló (borrado o dañado): se prueba por internet.
             usingLocal = false
             localFailedFor = song.videoId
+            startCurrent()
+            return
+        }
+        if (usingHiFi) {
+            // Si un stream HiFi FLAC falla al abrir en libmpv, failover transparente a YouTube Music.
+            usingHiFi = false
+            hiFiFailedFor = song.videoId
             startCurrent()
             return
         }
@@ -2751,12 +2998,15 @@ internal class PlayerController(private val scope: CoroutineScope) {
     fun pauseForVideo() {
         job?.cancel()
         loading = false
+        updatePositionAnchor(smoothPositionMs(), false)
         audioCommand { setPaused(true) }
     }
 
     fun togglePlay() {
         if (player == null || current == null) return
         if (playbackJob?.isActive == true) {
+            val nextPlaying = !isPlaying
+            updatePositionAnchor(smoothPositionMs(), nextPlaying)
             audioCommand { setPaused(!isPaused()) }
         } else if (!loading) {
             attempts = 0
@@ -2919,8 +3169,10 @@ internal class PlayerController(private val scope: CoroutineScope) {
     }
 
     fun seekTo(ms: Long) {
-        audioCommand { seek(ms) }
-        positionMs = ms
+        val target = ms.coerceAtLeast(0L)
+        audioCommand { seek(target) }
+        positionMs = target
+        updatePositionAnchor(target, isPlaying)
         saveCurrentEpisodeProgress(force = true)
     }
 
@@ -3932,7 +4184,12 @@ private fun PartyNowPlaying(
                 ) {
                     PlaybackCover(artwork, Modifier.size(coverWidth, coverSize), panoramic = panoramic, featured = true)
                 }
-                Column(Modifier.widthIn(max = 580.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(
+                    Modifier.widthIn(max = 580.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    var showPipelineOverlay by remember { mutableStateOf(false) }
                     Text(
                         song.title,
                         style = MaterialTheme.typography.headlineMedium,
@@ -3944,7 +4201,25 @@ private fun PartyNowPlaying(
                     if (song.artist.isNotBlank()) {
                         Text(song.artist, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
+                    AudioQualitySummaryBadge(
+                        quality = player.audioQualityInfo,
+                        onClick = { showPipelineOverlay = true },
+                        compact = false,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
                     player.message?.let { Text(it, color = ErrorRed) }
+                    if (showPipelineOverlay) {
+                        DesktopAudioPipelineOverlay(
+                            songTitle = song.title,
+                            songArtist = song.artist,
+                            quality = player.audioQualityInfo,
+                            telemetry = player.liveAudioTelemetry,
+                            equalizerState = DesktopPreferences.equalizerState,
+                            customProfiles = DesktopPreferences.equalizerCustomProfiles,
+                            normalizeVolume = DesktopLayoutPreferences.normalizeVolume,
+                            onDismiss = { showPipelineOverlay = false }
+                        )
+                    }
                 }
                 PlaybackProgress(player, Modifier.widthIn(max = 500.dp).fillMaxWidth())
                 PartyControls(player)
@@ -4090,8 +4365,22 @@ private fun App(
     onFactoryReset: (Boolean, List<DesktopResetDownload>) -> String?,
 ) {
     var showAccount by remember { mutableStateOf(false) }
+    var showWelcomeCover by remember {
+        mutableStateOf(
+            shouldShowWelcomeCover(
+                hasSeen = DesktopPreferences.hasSeenWelcomeCover,
+                showOnStartup = DesktopPreferences.showWelcomeOnStartup
+            )
+        )
+    }
+    var welcomeShowOnStartup by remember { mutableStateOf(DesktopPreferences.showWelcomeOnStartup) }
     var resetNotice by remember { mutableStateOf(resetResult?.let { Notice(it.message, it.failures > 0) }) }
-    StartupUpdateNotice(dataDir, UpdatePlatform.DESKTOP, System.getProperty("nuvox.desktop.version"), visible = !showAccount)
+    StartupUpdateNotice(
+        dataDir,
+        UpdatePlatform.DESKTOP,
+        System.getProperty("nuvox.desktop.version"),
+        visible = !showAccount && !showWelcomeCover
+    )
     var panel by remember { mutableStateOf(0) } // 0 = nada, 1 = cola, 2 = letra
     var section by remember { mutableStateOf(DesktopLayoutPreferences.lastSection.takeIf { DesktopLayoutPreferences.restoreSession } ?: 0) }
     var stack by remember { mutableStateOf<List<Route>>(emptyList()) }
@@ -4175,9 +4464,22 @@ private fun App(
         }
     }
     var tubeWatching by remember { mutableStateOf(false) }
+    var karaokeMode by remember { mutableStateOf(false) }
     var spotifyImportLink by remember { mutableStateOf<String?>(null) }
     spotifyImportLink?.let { link ->
-        PlaylistImportDialog(dataDir, link) { spotifyImportLink = null }
+        PlaylistImportDialog(
+            context = dataDir,
+            initialLink = link,
+            startImmediately = link.isNotBlank(),
+            dialogModifier = Modifier.widthIn(min = 520.dp, max = 720.dp),
+            existingDownloads = downloads?.items,
+            coverImage = { url, mod -> RemoteImage(url, mod) },
+            onDownloadSelected = { preview, selected, subfolder ->
+                downloads?.startLinkBatchDownload(preview, selected, subfolder)
+                navigate(2, listOf(Route.Downloads))
+            },
+            onDismiss = { spotifyImportLink = null }
+        )
     }
     val submitSearch: (String) -> Unit = { q ->
         val text = q.trim()
@@ -4187,7 +4489,7 @@ private fun App(
             if (section == 4 && stack.isEmpty()) {
                 searchSeq += 1
                 pendingTubeSearch = PendingSearch(text, searchSeq)
-            } else if (SpotifyPlaylistImporter.extractPlaylistId(text) != null) {
+            } else if (MediaLinkImporter.detectLink(text) != null) {
                 spotifyImportLink = text
             } else {
                 searchSeq += 1
@@ -4221,11 +4523,38 @@ private fun App(
     }
     val artwork = rememberPlaybackArtwork(player.current)
     val tint = rememberCoverTint(artwork.bitmap)
+    if (karaokeMode) {
+        DesktopKaraokeScreen(
+            player = player,
+            artwork = artwork.bitmap,
+            onExit = { karaokeMode = false }
+        )
+        return
+    }
     val palette = LocalDesktopPalette.current
+    val dismissWelcomeCover: (Boolean) -> Unit = { openImport ->
+        runCatching {
+            DesktopPreferences.updateWelcomeCover(
+                hasSeen = true,
+                showOnStartup = welcomeShowOnStartup
+            )
+        }
+        showWelcomeCover = false
+        if (openImport) spotifyImportLink = ""
+    }
     BoxWithConstraints(Modifier.fillMaxSize().background(Bg)
         .then(if (DesktopLayoutPreferences.thinWindowBorder && !tubeFullVisible) Modifier.border(1.dp, MaterialTheme.colorScheme.outlineVariant) else Modifier)
         .onPreviewKeyEvent { event ->
             if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+            if (showWelcomeCover) {
+                return@onPreviewKeyEvent when (event.key) {
+                    Key.Escape, Key.Enter, Key.NumPadEnter -> {
+                        dismissWelcomeCover(false)
+                        true
+                    }
+                    else -> false
+                }
+            }
             when {
                 event.isAltPressed && event.key == Key.DirectionLeft -> traverse(history, forward)
                 event.isAltPressed && event.key == Key.DirectionRight -> traverse(forward, history)
@@ -4243,7 +4572,9 @@ private fun App(
             if (!tubeWatchVisible) DesktopTopBar(
                 section, account, onAccount = { showAccount = true },
                 onParty = { searchState.listOpen = false; onPartyMode(true) },
-                onSelect = { navigate(it) }, onDownloads = { navigate(2, listOf(Route.Downloads)) }
+                onSelect = { navigate(it) },
+                onDownloads = { navigate(2, listOf(Route.Downloads)) },
+                onImportLink = { spotifyImportLink = "" }
             ) {
                 GlobalSearchBar(
                     state = searchState,
@@ -4318,7 +4649,18 @@ private fun App(
                         Box(Modifier.weight(1f).fillMaxWidth()) {
                             val route = stack.lastOrNull()
                             if (route != null) {
-                                key(route) { DetailHost(route, player, favs, account, open, back, { showAccount = true }) }
+                                key(route) {
+                                    DetailHost(
+                                        route = route,
+                                        player = player,
+                                        favs = favs,
+                                        account = account,
+                                        open = open,
+                                        back = back,
+                                        onOpenLogin = { showAccount = true },
+                                        onImportLink = { spotifyImportLink = "" }
+                                    )
+                                }
                             } else {
                                 when (section) {
                                     0 -> key(account.version) {
@@ -4341,10 +4683,33 @@ private fun App(
                                         val canDelete = downloads?.pending.isNullOrEmpty() && tubeState.pending.isEmpty() &&
                                             downloads?.isDownloaded(player.current?.videoId.orEmpty()) != true
                                         DesktopSettings(
-                                            dataDir, player.equalizerPresets, player.equalizerPreset, player.equalizerBands,
-                                            player::setEqualizerBand, selectedPalette, paletteError, onPalette,
-                                            selectedLogo, logoError, onLogo, player::selectEqualizer,
+                                            dir = dataDir,
+                                            equalizerAvailable = player.equalizerAvailable,
+                                            equalizerState = DesktopPreferences.equalizerState,
+                                            equalizerCustomProfiles = DesktopPreferences.equalizerCustomProfiles,
+                                            onEqualizerEnabled = player::setEqualizerEnabled,
+                                            onEqualizerPreset = player::selectEqualizerPreset,
+                                            onBandChange = player::setEqualizerBand,
+                                            onEqualizerPreamp = player::setEqualizerPreamp,
+                                            onEqualizerAutoPreamp = player::setEqualizerAutoPreamp,
+                                            onEqualizerBassBoost = player::setEqualizerBassBoost,
+                                            onEqualizerStereoWidth = player::setEqualizerStereoWidth,
+                                            onEqualizerVocalAttenuation = player::setVocalAttenuation,
+                                            onSaveEqualizerProfile = player::saveEqualizerProfile,
+                                            onRenameEqualizerProfile = player::renameEqualizerProfile,
+                                            onDeleteEqualizerProfile = player::deleteEqualizerProfile,
+                                            onResetEqualizer = player::resetEqualizer,
+                                            selectedPalette = selectedPalette,
+                                            paletteError = paletteError,
+                                            onPalette = onPalette,
+                                            selectedLogo = selectedLogo,
+                                            logoError = logoError,
+                                            onLogo = onLogo,
                                             onImportSpotify = { spotifyImportLink = "" },
+                                            onShowWelcomeCover = {
+                                                welcomeShowOnStartup = DesktopPreferences.showWelcomeOnStartup
+                                                showWelcomeCover = true
+                                            },
                                             downloadPaths = downloadPaths, canDeleteDownloads = canDelete,
                                             onDeleteDownloads = {
                                                 if (canDelete) {
@@ -4358,6 +4723,9 @@ private fun App(
                                                     tubeDownloads.mapNotNull { video -> video.localPath?.let { DesktopResetDownload(video.id, it) } }
                                                 onFactoryReset(include, files)
                                             },
+                                            onProbeHiFiMirror = player::probeHiFiMirror,
+                                            onRefreshHiFiMirrors = player::refreshHiFiMirrors,
+                                            onCustomHiFiMirrorChanged = player::onCustomHiFiMirrorChanged,
                                             accountContent = {
                                                 AccountSettingsContent(account) { showAccount = true }
                                             }
@@ -4386,7 +4754,11 @@ private fun App(
                 }
                 if (!tubeWatchVisible) when (panel) {
                     1 -> QueuePanel(player, Modifier.width(detailWidth).fillMaxHeight())
-                    2 -> LyricsPanel(player, Modifier.width(detailWidth).fillMaxHeight())
+                    2 -> LyricsPanel(
+                        player = player,
+                        modifier = Modifier.width(detailWidth).fillMaxHeight(),
+                        onOpenKaraoke = { karaokeMode = true }
+                    )
                 }
             }
             if (!tubeWatchVisible && showAccount) AccountDialog(account) { showAccount = false }
@@ -4396,6 +4768,7 @@ private fun App(
                 artwork = artwork,
                 panel = panel,
                 onPanel = { panel = if (panel == it) 0 else it },
+                onOpenKaraoke = { karaokeMode = true },
                 onOpenRoute = { r -> navigate(section, listOf(r)) }
             ) { src ->
                 when {
@@ -4403,6 +4776,28 @@ private fun App(
                     src.section != null -> navigate(src.section)
                 }
             }
+        }
+        if (showWelcomeCover) {
+            val welcomeFocus = remember { FocusRequester() }
+            LaunchedEffect(Unit) { welcomeFocus.requestFocus() }
+            WelcomeCoverScreen(
+                config = remember { nuvoxDesktopWelcomeConfig(System.getProperty("nuvox.desktop.version")) },
+                logo = {
+                    Image(
+                        painter = BitmapPainter(useResource(selectedLogo.resource, ::loadImageBitmap)),
+                        contentDescription = "Logo de Nuvox",
+                        modifier = Modifier.size(68.dp)
+                    )
+                },
+                showOnStartup = welcomeShowOnStartup,
+                onShowOnStartupChange = { welcomeShowOnStartup = it },
+                onPrimaryAction = { dismissWelcomeCover(false) },
+                onSecondaryAction = { dismissWelcomeCover(true) },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .focusRequester(welcomeFocus)
+                    .focusable()
+            )
         }
     }
 }
@@ -5228,7 +5623,8 @@ private fun LyricsPanel(
     modifier: Modifier,
     showHeader: Boolean = true,
     transparentBackground: Boolean = false,
-    fadeBottom: Boolean = false
+    fadeBottom: Boolean = false,
+    onOpenKaraoke: (() -> Unit)? = null
 ) {
     val song = player.current
     val target = DesktopLayoutPreferences.lyricsLanguage
@@ -5240,17 +5636,39 @@ private fun LyricsPanel(
     var offsetMs by remember(player, song?.videoId, defaultOffset) {
         mutableLongStateOf(song?.let { player.lyricsOffsetMs(it.videoId) } ?: 0L)
     }
+    var savedOffsetTick by remember(song?.videoId) { mutableIntStateOf(0) }
+    var savedOffsetNotice by remember(song?.videoId) { mutableStateOf(false) }
+    var showCandidateDialog by remember(song?.videoId) { mutableStateOf(false) }
+    var manualVersion by remember(song?.videoId) { mutableIntStateOf(0) }
+
+    LaunchedEffect(savedOffsetTick) {
+        if (savedOffsetTick > 0) {
+            savedOffsetNotice = true
+            delay(2_000L)
+            savedOffsetNotice = false
+        }
+    }
+
     Column(
         modifier
             .then(if (transparentBackground) Modifier else Modifier.background(background))
             .padding(16.dp)
     ) {
         if (showHeader) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 Text("Letra", Modifier.weight(1f), fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
-                if (song != null) {
-                    DesktopLyricsOffsetControl(offsetMs, defaultOffset) { nextOffset ->
-                        if (player.saveLyricsOffset(song.videoId, nextOffset)) offsetMs = nextOffset
+                if (song != null && onOpenKaraoke != null) {
+                    TextButton(
+                        onClick = onOpenKaraoke,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Icon(Icons.Filled.Fullscreen, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Modo Karaoke", fontSize = 12.sp, maxLines = 1)
                     }
                 }
             }
@@ -5259,41 +5677,81 @@ private fun LyricsPanel(
             Spacer(Modifier.height(12.dp))
             Text("Poné una canción para ver su letra.", color = Muted)
         } else {
-            if (showHeader) {
-                Text(
-                    "${song.title} · ${song.artist}",
-                    color = Muted,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+            val seconds = (player.lengthMs / 1_000).toInt().takeIf { it > 0 } ?: song.durationSec.takeIf { it > 0 }
+            if (showCandidateDialog) {
+                DesktopLyricsCandidateDialog(
+                    rawTitle = song.title,
+                    rawArtist = song.artist,
+                    durationSeconds = seconds,
+                    videoId = song.videoId,
+                    onSelect = { candidate ->
+                        LyricsRepository.selectManualLyrics(
+                            videoId = song.videoId,
+                            title = song.title,
+                            artist = song.artist,
+                            durationSeconds = seconds,
+                            chosen = candidate.result
+                        )
+                        manualVersion++
+                        showCandidateDialog = false
+                    },
+                    onDismiss = { showCandidateDialog = false }
                 )
-            } else {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "${song.title} · ${song.artist}",
-                        Modifier.weight(1f),
-                        color = Muted,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    DesktopLyricsOffsetControl(offsetMs, defaultOffset) { nextOffset ->
-                        if (player.saveLyricsOffset(song.videoId, nextOffset)) offsetMs = nextOffset
-                    }
+            }
+            Text(
+                "${song.title} · ${song.artist}",
+                color = Muted,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                DesktopLyricsOffsetBar(
+                    offsetMs = offsetMs,
+                    onAdjust = { delta ->
+                        val next = (offsetMs + delta).coerceIn(
+                            DesktopPreferences.LYRICS_OFFSET_MIN_MS,
+                            DesktopPreferences.LYRICS_OFFSET_MAX_MS
+                        )
+                        if (player.saveLyricsOffset(song.videoId, next)) {
+                            offsetMs = next
+                            savedOffsetTick++
+                        }
+                    },
+                    onReset = {
+                        if (player.saveLyricsOffset(song.videoId, 0L)) {
+                            offsetMs = 0L
+                            savedOffsetTick++
+                        }
+                    },
+                    savedNoticeVisible = savedOffsetNotice
+                )
+                TextButton(
+                    onClick = { showCandidateDialog = true },
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Icon(Icons.Filled.SwapHoriz, null, Modifier.size(15.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text("Otra letra", fontSize = 11.sp, maxLines = 1)
                 }
             }
-            Spacer(Modifier.height(10.dp))
-            val seconds = (player.lengthMs / 1_000).toInt().takeIf { it > 0 }
+            Spacer(Modifier.height(6.dp))
             var retry by remember(song.videoId) { mutableIntStateOf(0) }
             var mode by remember(song.videoId) { mutableStateOf(LyricsDisplayMode.ORIGINAL) }
             var source by remember(song.videoId) { mutableStateOf<String?>(null) }
             var retryTranslation by remember(song.videoId) { mutableIntStateOf(0) }
-            Loader(Triple(song.videoId, seconds, retry), {
+            Loader(Triple(song.videoId, seconds, retry + manualVersion * 1000), {
                 LyricsRepository.fetchLyrics(
                     song.title,
                     song.artist,
                     null,
-                    seconds
+                    seconds,
+                    song.videoId
                 )
             }) { res ->
                 val hasLyrics = res is LyricsResult.Synced || res is LyricsResult.PlainOnly
@@ -5306,6 +5764,26 @@ private fun LyricsPanel(
                 }
                 val translation = (translated as? LyricsTranslationResult.Ready)?.translation
                 if (hasLyrics) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        DesktopLyricsStatusBadge(
+                            granularity = res.syncGranularity(),
+                            source = res.sourceLabel()
+                        )
+                        if (!showHeader && onOpenKaraoke != null) {
+                            TextButton(
+                                onClick = onOpenKaraoke,
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Icon(Icons.Filled.Fullscreen, null, Modifier.size(15.dp))
+                                Spacer(Modifier.width(3.dp))
+                                Text("Karaoke", fontSize = 11.sp)
+                            }
+                        }
+                    }
                     DesktopLyricsControls(
                         desktopLyricsTranslator.languages, mode, source, target, translated,
                         onMode = { mode = it }, onSource = { source = it },
@@ -5314,7 +5792,7 @@ private fun LyricsPanel(
                     )
                 }
                 when (res) {
-                    is LyricsResult.Synced -> key(song.videoId) {
+                    is LyricsResult.Synced -> key(song.videoId, manualVersion) {
                         SyncedLyrics(res.lines, player, offsetMs, mode, translation, fadeBottom = fadeBottom)
                     }
                     is LyricsResult.PlainOnly -> {
@@ -5351,25 +5829,6 @@ private fun desktopLyricsFont(): FontFamily = when (DesktopLayoutPreferences.lyr
 }
 
 @Composable
-private fun DesktopLyricsOffsetControl(offsetMs: Long, defaultOffset: Long, onOffset: (Long) -> Unit) {
-    var expanded by remember { mutableStateOf(false) }
-    val offsetSeconds = (offsetMs / 1000.0).toString()
-    val label = when {
-        offsetMs == 0L -> "Sync"
-        offsetMs > 0L -> "Sync +${offsetSeconds} s"
-        else -> "Sync ${offsetSeconds} s"
-    }
-    Box {
-        TextButton(onClick = { expanded = true }) { Text(label, maxLines = 1) }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            DropdownMenuItem(text = { Text("Atrasar 0,5 s") }, onClick = { onOffset(offsetMs - 500L) })
-            DropdownMenuItem(text = { Text("Adelantar 0,5 s") }, onClick = { onOffset(offsetMs + 500L) })
-            DropdownMenuItem(text = { Text("Usar ajuste predeterminado") }, onClick = { onOffset(defaultOffset) })
-        }
-    }
-}
-
-@Composable
 private fun SyncedLyrics(
     lines: List<LyricLine>,
     player: PlayerController,
@@ -5382,38 +5841,84 @@ private fun SyncedLyrics(
         player.syncedLyricsVisible = true
         onDispose { player.syncedLyricsVisible = false }
     }
-    val active by remember(lines, player, offsetMs) {
-        derivedStateOf(structuralEqualityPolicy()) {
-            LyricsRepository.currentLineIndex(lines, player.positionMs + offsetMs)
+    var smoothPosMs by remember(player, lines) { mutableLongStateOf(player.smoothPositionMs()) }
+    LaunchedEffect(player, lines, player.isPlaying) {
+        if (!player.isPlaying) {
+            smoothPosMs = player.smoothPositionMs()
+        } else {
+            while (true) {
+                withFrameNanos {
+                    smoothPosMs = player.smoothPositionMs()
+                }
+            }
         }
     }
+    LaunchedEffect(player.positionMs) {
+        if (!player.isPlaying) smoothPosMs = player.positionMs
+    }
+
+    val effectivePosMs = smoothPosMs + offsetMs
+    val active = LyricsRepository.currentLineIndex(lines, effectivePosMs)
+    val gaps = remember(lines) { LyricsRepository.detectInstrumentalGaps(lines) }
+    val activeGap = LyricsRepository.activeInstrumentalGap(gaps, effectivePosMs)
     val state = rememberLazyListState()
     val reducedMotion = DesktopLayoutPreferences.reduceMotion
     LaunchedEffect(lines, active) {
         val index = (active - 2).coerceAtLeast(0)
         if (reducedMotion) state.scrollToItem(index) else state.animateScrollToItem(index)
     }
+    val fontFamily = desktopLyricsFont()
+    val accent = Green
+    val textMain = TextMain
     LazyColumn(
         modifier = Modifier.bottomScrollFade(fadeBottom, state.canScrollForward),
         state = state,
         contentPadding = PaddingValues(bottom = if (fadeBottom) 20.dp else 0.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        if (activeGap != null && activeGap.afterLineIndex == -1) {
+            item(key = "panel-intro-gap") {
+                val prog = ((effectivePosMs - activeGap.startMs).toFloat() /
+                    (activeGap.endMs - activeGap.startMs).coerceAtLeast(1L)).coerceIn(0f, 1f)
+                InstrumentalInterludeDots(progress = prog, activeColor = accent, dotSize = 8.dp)
+            }
+        }
         itemsIndexed(lines) { i, line ->
             val isActive = i == active
-            val reduced = DesktopLayoutPreferences.reduceMotion
-            val alpha by animateFloatAsState(if (isActive) 1f else 0.45f, tween(if (reduced) 0 else 300))
-            Text(
-                (translation?.displayLine(line.text, i, mode) ?: line.text).ifBlank { "♪" },
+            val isPast = active >= 0 && i < active
+            val translatedLine = translation?.displayLine(line.text, i, LyricsDisplayMode.TRANSLATED)
+            val primaryText = when (mode) {
+                LyricsDisplayMode.TRANSLATED -> translatedLine?.takeIf { it.isNotBlank() } ?: line.text
+                else -> line.text
+            }
+            val secondaryText = if (mode == LyricsDisplayMode.BILINGUAL) {
+                translatedLine?.takeIf { it.isNotBlank() && it != line.text }
+            } else null
+
+            SyllableSyncedLyricRow(
+                line = line,
+                displayText = primaryText,
+                secondaryTranslation = secondaryText,
+                currentPositionMs = effectivePosMs,
+                isActive = isActive,
+                isPast = isPast,
                 fontSize = DesktopLayoutPreferences.lyricsSize.sp,
-                fontFamily = desktopLyricsFont(),
-                fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.Normal,
-                color = TextMain.copy(alpha = alpha),
-                modifier = Modifier.clickable {
+                fontFamily = fontFamily,
+                activeColor = textMain,
+                inactiveColor = textMain,
+                centerAligned = false,
+                emphasizeActiveWord = false,
+                onClick = {
                     val position = (line.timeMs - offsetMs).coerceAtLeast(0L)
                     player.seekTo(if (player.lengthMs > 0L) position.coerceAtMost(player.lengthMs) else position)
-                }.then(if (isActive || reduced) Modifier else Modifier.blur(1.5.dp))
+                },
+                modifier = if (isActive || reducedMotion) Modifier else Modifier.blur(0.8.dp)
             )
+            if (activeGap != null && activeGap.afterLineIndex == i) {
+                val prog = ((effectivePosMs - activeGap.startMs).toFloat() /
+                    (activeGap.endMs - activeGap.startMs).coerceAtLeast(1L)).coerceIn(0f, 1f)
+                InstrumentalInterludeDots(progress = prog, activeColor = accent, dotSize = 8.dp)
+            }
         }
     }
 }
@@ -5426,6 +5931,7 @@ private fun DesktopTopBar(
     onParty: () -> Unit,
     onSelect: (Int) -> Unit,
     onDownloads: () -> Unit,
+    onImportLink: () -> Unit = {},
     search: @Composable () -> Unit
 ) {
     val destinations = listOf(0 to "Inicio", 3 to "Explorar", 4 to "Tube", -1 to "Fiesta", 5 to "Ajustes")
@@ -5452,12 +5958,14 @@ private fun DesktopTopBar(
     val quickActions: @Composable () -> Unit = {
         var quickMenu by remember { mutableStateOf(false) }
         if (DesktopLayoutPreferences.showQuickActions) {
+            TopBarAction(Icons.Filled.Link, "Importar link", onImportLink)
             TopBarAction(Icons.Filled.LibraryMusic, "Biblioteca") { onSelect(2) }
             TopBarAction(Icons.Filled.Download, "Descargas", onDownloads)
         } else {
             Box {
                 TopBarAction(Icons.Filled.MoreVert, "Accesos rápidos") { quickMenu = true }
                 DropdownMenu(quickMenu, { quickMenu = false }) {
+                    DropdownMenuItem({ Text("Importar link") }, { quickMenu = false; onImportLink() })
                     DropdownMenuItem({ Text("Biblioteca") }, { quickMenu = false; onSelect(2) })
                     DropdownMenuItem({ Text("Descargas") }, { quickMenu = false; onDownloads() })
                 }
@@ -5535,7 +6043,8 @@ private fun DetailHost(
     account: AccountController,
     open: (Route) -> Unit,
     back: () -> Unit,
-    onOpenLogin: () -> Unit
+    onOpenLogin: () -> Unit,
+    onImportLink: () -> Unit = {}
 ) {
     when (route) {
         is Route.Album -> AlbumScreen(route, player, favs, back)
@@ -5545,7 +6054,7 @@ private fun DetailHost(
         is Route.Chart -> ChartScreen(route, player, open, back)
         is Route.History -> HistoryScreen(player, favs, back)
         is Route.MyPlaylist -> MyPlaylistScreen(route, player, favs, back)
-        is Route.Downloads -> DownloadsScreen(player, favs, back)
+        is Route.Downloads -> DownloadsScreen(player, favs, back, onImportLink)
         is Route.Section -> SectionScreen(route, player, open, back)
         is Route.Podcast -> PodcastChannelScreen(route, player, favs, back)
         is Route.PodcastsExplore -> DesktopPodcastsExploreScreen(player, favs, open, back)
@@ -5731,8 +6240,12 @@ private fun SearchSuggestions(state: GlobalSearchState, history: List<String>, o
                 .background(CardBg)
                 .padding(vertical = 6.dp)
         ) {
-            if (SpotifyPlaylistImporter.extractPlaylistId(typed) != null) {
-                SuggestionRow(Icons.Filled.Add, "Importar playlist de Spotify") { onPick(typed) }
+            val detected = remember(typed) { MediaLinkImporter.detectLink(typed) }
+            if (detected != null) {
+                SuggestionRow(
+                    Icons.Filled.Link,
+                    "Importar / descargar ${detected.kind.displayName.lowercase()} de ${detected.platform.displayName}"
+                ) { onPick(typed) }
             } else if (typed.isNotEmpty()) {
                 SuggestionRow(Icons.Filled.Search, "Buscar «$typed»") { onPick(typed) }
             }
@@ -7342,7 +7855,12 @@ private fun AlbumsRow(title: String, entries: List<Triple<String, String, String
 // ───────────────────────────── Descargas / Mostrar todo ─────────────────────────────
 
 @Composable
-private fun DownloadsScreen(player: PlayerController, favs: FavoritesController, onBack: () -> Unit) {
+private fun DownloadsScreen(
+    player: PlayerController,
+    favs: FavoritesController,
+    onBack: () -> Unit,
+    onImportLink: () -> Unit = {}
+) {
     val downloads = LocalDownloads.current
     var confirmAll by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize()) {
@@ -7351,17 +7869,101 @@ private fun DownloadsScreen(player: PlayerController, favs: FavoritesController,
             Text("Las descargas no están disponibles.", color = Muted)
             return@Column
         }
+        val batch by downloads.batchState.collectAsState()
         val songs = remember(downloads.items) { downloads.items.map { it.toSong() } }
         val from = PlaySource("Descargas", route = Route.Downloads)
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Column(Modifier.weight(1f)) {
                 Text("Descargas", fontSize = 34.sp, fontWeight = FontWeight.ExtraBold)
                 Text("${songs.size} canciones · suenan sin internet", color = Muted)
             }
+            Button(
+                onClick = onImportLink,
+                colors = ButtonDefaults.buttonColors(containerColor = Green, contentColor = Color.Black)
+            ) {
+                DesktopIcon(Icons.Filled.Link, null, Modifier.size(18.dp), tint = Color.Black)
+                Spacer(Modifier.width(6.dp))
+                Text("Descargar por link", fontWeight = FontWeight.Bold)
+            }
             if (songs.isNotEmpty()) {
                 PlayButton("Reproducir todo") { player.playQueue(songs, 0, from) }
-                Spacer(Modifier.width(8.dp))
                 TextButton(onClick = { confirmAll = true }) { Text("Borrar todo", color = ErrorRed) }
+            }
+        }
+        if (batch.hasBanner) {
+            Spacer(Modifier.height(12.dp))
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(CardBg)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        if (batch.batchTitle.isNotBlank()) {
+                            Text(
+                                batch.batchTitle,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(batch.summaryText(), color = Muted, fontSize = 13.sp)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (batch.isRunning) {
+                            OutlinedButton(onClick = { downloads.cancelBatchDownload() }) {
+                                Text("Cancelar lote", color = ErrorRed)
+                            }
+                        } else {
+                            if (batch.failedItems.isNotEmpty()) {
+                                Button(
+                                    onClick = { downloads.retryFailedBatchDownloads() },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Green, contentColor = Color.Black)
+                                ) {
+                                    Text("Reintentar fallidas (${batch.failedItems.size})", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            TextButton(onClick = { downloads.dismissBatchSummary() }) {
+                                Text("Ocultar")
+                            }
+                        }
+                    }
+                }
+                if (batch.totalCount > 0) {
+                    val progressFraction = ((batch.completedCount + batch.failedItems.size).toFloat() / batch.totalCount)
+                        .coerceIn(0f, 1f)
+                    LinearProgressIndicator(
+                        progress = { progressFraction },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = Green
+                    )
+                }
+                if (batch.activeTracks.isNotEmpty()) {
+                    Text(
+                        text = "En curso: " + batch.activeTracks.joinToString(" · ") { it.title },
+                        color = Muted,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (batch.failedItems.isNotEmpty() && !batch.isRunning) {
+                    val sampleErrors = batch.failedItems.take(3).joinToString(" · ") { "${it.track.title}: ${it.error}" }
+                    Text(
+                        text = sampleErrors,
+                        color = ErrorRed,
+                        fontSize = 12.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
         if (downloads.pending.isNotEmpty()) {
@@ -7555,6 +8157,7 @@ private fun PlayerBar(
     artwork: PlaybackArtwork,
     panel: Int,
     onPanel: (Int) -> Unit,
+    onOpenKaraoke: () -> Unit = {},
     onOpenRoute: (Route) -> Unit,
     onSourceClick: (PlaySource) -> Unit
 ) {
@@ -7568,8 +8171,41 @@ private fun PlayerBar(
     var menu by remember { mutableStateOf(false) }
     var speedMenu by remember { mutableStateOf(false) }
     var sleepMenu by remember { mutableStateOf(false) }
+    var showEqualizerDialog by remember { mutableStateOf(false) }
+    var showPipelineOverlay by remember { mutableStateOf(false) }
     var songForPlaylist by remember { mutableStateOf<Song?>(null) }
     songForPlaylist?.let { selected -> AddToPlaylistDialog(selected) { songForPlaylist = null } }
+    if (showPipelineOverlay) {
+        DesktopAudioPipelineOverlay(
+            songTitle = song.title,
+            songArtist = song.artist,
+            quality = player.audioQualityInfo,
+            telemetry = player.liveAudioTelemetry,
+            equalizerState = DesktopPreferences.equalizerState,
+            customProfiles = DesktopPreferences.equalizerCustomProfiles,
+            normalizeVolume = DesktopLayoutPreferences.normalizeVolume,
+            onDismiss = { showPipelineOverlay = false }
+        )
+    }
+    if (showEqualizerDialog && player.equalizerAvailable) {
+        DesktopEqualizerDialog(
+            state = DesktopPreferences.equalizerState,
+            customProfiles = DesktopPreferences.equalizerCustomProfiles,
+            onEnabledChange = player::setEqualizerEnabled,
+            onSelectPreset = player::selectEqualizerPreset,
+            onBandChange = player::setEqualizerBand,
+            onPreampChange = player::setEqualizerPreamp,
+            onAutoPreampChange = player::setEqualizerAutoPreamp,
+            onBassBoostChange = player::setEqualizerBassBoost,
+            onStereoWidthChange = player::setEqualizerStereoWidth,
+            onVocalAttenuationChange = player::setVocalAttenuation,
+            onSaveProfile = player::saveEqualizerProfile,
+            onRenameProfile = player::renameEqualizerProfile,
+            onDeleteProfile = player::deleteEqualizerProfile,
+            onReset = player::resetEqualizer,
+            onDismiss = { showEqualizerDialog = false }
+        )
+    }
 
     val info: @Composable (Modifier) -> Unit = { modifier ->
         val route = song.podcastBrowseId?.let { Route.Podcast(it, song.artist, "", song.thumbnail) }
@@ -7577,13 +8213,18 @@ private fun PlayerBar(
         Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             PlaybackCover(artwork, Modifier.size(if (compact) 36.dp else 46.dp)
                 .clickable(enabled = route != null) { route?.let(onOpenRoute) })
-            Column(Modifier.weight(1f)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                 Text(song.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(player.message ?: song.artist,
                     Modifier.clickable(enabled = route != null && player.message == null) { route?.let(onOpenRoute) },
                     color = if (player.message != null) MaterialTheme.colorScheme.error else Muted,
                     style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                AudioQualitySummaryBadge(
+                    quality = player.audioQualityInfo,
+                    onClick = { showPipelineOverlay = true },
+                    compact = true
+                )
             }
         }
     }
@@ -7605,7 +8246,28 @@ private fun PlayerBar(
     }
     val secondary: @Composable (Modifier, Boolean) -> Unit = { modifier, wide ->
         Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.End) {
+            if (player.equalizerAvailable) {
+                val eqActive = DesktopPreferences.equalizerState.isProcessingActive
+                Box {
+                    PlayerIcon(
+                        icon = Icons.Filled.GraphicEq,
+                        label = if (eqActive) "Ecualizador (activo)" else "Ecualizador",
+                        active = showEqualizerDialog || eqActive
+                    ) { showEqualizerDialog = !showEqualizerDialog }
+                    if (eqActive) {
+                        Box(
+                            Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 4.dp, end = 4.dp)
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(Green)
+                        )
+                    }
+                }
+            }
             PlayerIcon(Icons.Filled.Mic, "Letra", panel == 2) { onPanel(2) }
+            PlayerIcon(Icons.Filled.Fullscreen, "Modo Karaoke", false, onOpenKaraoke)
             PlayerIcon(Icons.AutoMirrored.Filled.QueueMusic, "Cola", panel == 1) { onPanel(1) }
             if (downloads != null) {
                 val downloaded = downloads.isDownloaded(song.videoId)

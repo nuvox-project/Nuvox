@@ -13,6 +13,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.cache.Cache
+import com.marco.nuvox.player.AudioDiskCache
 import com.marco.nuvox.player.PlaybackQueue
 import com.marco.nuvox.util.PlatformLog
 import kotlinx.coroutines.CoroutineScope
@@ -71,6 +72,8 @@ object AppSettings {
     private const val K_PURE_BLACK_AMOLED = "pure_black_amoled"
     private const val K_SPONSORBLOCK_ENABLED = "sponsorblock_enabled"
     private const val K_ONBOARDING_COMPLETED = "onboarding_completed_v1"
+    private const val K_HAS_SEEN_WELCOME_COVER = "has_seen_welcome_cover"
+    private const val K_SHOW_WELCOME_ON_STARTUP = "show_welcome_on_startup"
 
     // Nuevas claves de apariencia, reproductor, letras, audio y privacidad
     private const val K_DYNAMIC_ARTWORK_COLOR = "dynamic_artwork_color"
@@ -83,6 +86,7 @@ object AppSettings {
     private const val K_WIFI_QUALITY = "wifi_streaming_quality"
     private const val K_MOBILE_QUALITY = "mobile_streaming_quality"
     private const val K_VOLUME_NORMALIZATION = "volume_normalization"
+    private const val K_AUDIO_CACHE_MAX_MB = "audio_cache_max_mb"
     private const val K_MAX_RECENT_SONGS = "max_recent_songs_shown"
     private const val K_SAVE_SEARCH_HISTORY = "save_search_history"
 
@@ -112,6 +116,17 @@ object AppSettings {
         0xFF6366F1L to "Índigo Profundo",
         0xFFFF6D00L to "Naranja Solar",
         0xFFE5E7EBL to "Blanco Minimal"
+    )
+
+    const val DEFAULT_AUDIO_CACHE_MAX_MB = 512
+
+    val AUDIO_CACHE_OPTIONS_MB: List<Pair<Int, String>> = listOf(
+        0 to "Desactivada",
+        128 to "128 MB",
+        256 to "256 MB",
+        512 to "512 MB (Recomendado)",
+        1024 to "1 GB",
+        2048 to "2 GB"
     )
 
     val AVAILABLE_COUNTRIES: List<Pair<String, String>> = listOf(
@@ -221,6 +236,9 @@ object AppSettings {
     var volumeNormalization by mutableStateOf(false)
         private set
 
+    var audioCacheMaxMb by mutableIntStateOf(DEFAULT_AUDIO_CACHE_MAX_MB)
+        private set
+
     var maxRecentSongsShown by mutableIntStateOf(15)
         private set
 
@@ -228,6 +246,15 @@ object AppSettings {
         private set
 
     var hasCompletedOnboarding by mutableStateOf(true)
+        private set
+
+    var hasSeenWelcomeCover by mutableStateOf(false)
+        private set
+
+    var showWelcomeOnStartup by mutableStateOf(false)
+        private set
+
+    var welcomeCoverReplayRequested by mutableStateOf(false)
         private set
 
     val showOnboardingOverlay: Boolean
@@ -289,6 +316,8 @@ object AppSettings {
         pureBlackAmoled = p.getBoolean(K_PURE_BLACK_AMOLED, false)
         sponsorBlockEnabled = p.getBoolean(K_SPONSORBLOCK_ENABLED, true)
         hasCompletedOnboarding = p.getBoolean(K_ONBOARDING_COMPLETED, false)
+        hasSeenWelcomeCover = p.getBoolean(K_HAS_SEEN_WELCOME_COVER, false)
+        showWelcomeOnStartup = p.getBoolean(K_SHOW_WELCOME_ON_STARTUP, false)
 
         dynamicArtworkColor = p.getBoolean(K_DYNAMIC_ARTWORK_COLOR, true)
         artworkCornerRadiusDp = p.getInt(K_ARTWORK_CORNER_RADIUS, 12)
@@ -304,6 +333,7 @@ object AppSettings {
             StreamingQuality.valueOf(p.getString(K_MOBILE_QUALITY, null) ?: StreamingQuality.NORMAL.name)
         }.getOrDefault(StreamingQuality.NORMAL)
         volumeNormalization = p.getBoolean(K_VOLUME_NORMALIZATION, false)
+        audioCacheMaxMb = p.getInt(K_AUDIO_CACHE_MAX_MB, DEFAULT_AUDIO_CACHE_MAX_MB).coerceIn(0, 4096)
         maxRecentSongsShown = p.getInt(K_MAX_RECENT_SONGS, 15).coerceIn(10, 50)
         saveSearchHistory = p.getBoolean(K_SAVE_SEARCH_HISTORY, true)
 
@@ -477,6 +507,24 @@ object AppSettings {
         hasCompletedOnboarding = false
         prefs?.edit()?.putBoolean(K_ONBOARDING_COMPLETED, false)?.apply()
         notifyChanged()
+    }
+
+    fun updateWelcomeCover(hasSeen: Boolean, showOnStartup: Boolean) {
+        hasSeenWelcomeCover = hasSeen
+        showWelcomeOnStartup = showOnStartup
+        prefs?.edit()
+            ?.putBoolean(K_HAS_SEEN_WELCOME_COVER, hasSeen)
+            ?.putBoolean(K_SHOW_WELCOME_ON_STARTUP, showOnStartup)
+            ?.apply()
+        notifyChanged()
+    }
+
+    fun requestWelcomeCover() {
+        welcomeCoverReplayRequested = true
+    }
+
+    fun consumeWelcomeCoverRequest() {
+        welcomeCoverReplayRequested = false
     }
 
     fun syncAccountsState(context: Context) {
@@ -1093,6 +1141,15 @@ object AppSettings {
         if (podcastPreviewOnMetered == value) return
         podcastPreviewOnMetered = value
         prefs?.edit()?.putBoolean(K_PODCAST_PREVIEW_METERED, value)?.apply()
+        notifyChanged()
+    }
+
+    fun updateAudioCacheMaxMb(value: Int) {
+        val clamped = value.coerceIn(0, 4096)
+        if (audioCacheMaxMb == clamped) return
+        audioCacheMaxMb = clamped
+        prefs?.edit()?.putInt(K_AUDIO_CACHE_MAX_MB, clamped)?.apply()
+        AudioDiskCache.updateMaxSizeMb(clamped)
         notifyChanged()
     }
 

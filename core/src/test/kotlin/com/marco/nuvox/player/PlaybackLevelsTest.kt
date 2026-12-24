@@ -27,4 +27,24 @@ class PlaybackLevelsTest {
         assertEquals(0.05f, transitionVolume(-1.0), 0f)
         assertEquals(1f, transitionVolume(2.0), 0f)
     }
+
+    @Test fun overlappingCrossfadeDurationAndEqualPowerCurvesMaintainConstantPower() {
+        assertEquals(6_000L, crossfadeOverlapMillis(6, 180_000L, live = false, repeatsTrack = false))
+        assertEquals(11_000L, crossfadeOverlapMillis(12, 33_000L, live = false, repeatsTrack = false))
+        assertEquals(0L, crossfadeOverlapMillis(0, 180_000L, live = false, repeatsTrack = false))
+        assertEquals(0L, crossfadeOverlapMillis(6, 900_000L, live = false, repeatsTrack = false))
+        assertEquals(0L, crossfadeOverlapMillis(6, 180_000L, live = true, repeatsTrack = false))
+        assertEquals(0L, crossfadeOverlapMillis(6, 180_000L, live = false, repeatsTrack = true))
+
+        assertEquals(1f, equalPowerFadeOut(0.0), 0.0001f)
+        assertEquals(0f, equalPowerFadeIn(0.0), 0.0001f)
+        assertEquals(0f, equalPowerFadeOut(1.0), 0.0001f)
+        assertEquals(1f, equalPowerFadeIn(1.0), 0.0001f)
+
+        for (p in listOf(0.0, 0.25, 0.5, 0.75, 1.0)) {
+            val outV = equalPowerFadeOut(p)
+            val inV = equalPowerFadeIn(p)
+            assertEquals(1f, outV * outV + inV * inV, 0.001f)
+        }
+    }
 }

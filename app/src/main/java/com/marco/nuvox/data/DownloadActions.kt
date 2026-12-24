@@ -151,7 +151,11 @@ internal fun logMusicDownload(context: Context, message: String) {
     }
 }
 
-internal fun publishAudioToMusicFolder(context: Context, file: File): Boolean {
+internal fun publishAudioToMusicFolder(
+    context: Context,
+    file: File,
+    mimeType: String = "audio/mp4"
+): Boolean {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return true
     val resolver = context.contentResolver
     val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
@@ -169,7 +173,7 @@ internal fun publishAudioToMusicFolder(context: Context, file: File): Boolean {
         val values = ContentValues().apply {
             put(MediaStore.Audio.Media.DISPLAY_NAME, file.name)
             put(MediaStore.Audio.Media.TITLE, file.nameWithoutExtension)
-            put(MediaStore.Audio.Media.MIME_TYPE, "audio/mp4")
+            put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
             put(MediaStore.Audio.Media.RELATIVE_PATH, relativePath)
             put(MediaStore.Audio.Media.IS_PENDING, 1)
         }

@@ -53,9 +53,15 @@ class LyricsTranslator(private val engine: LyricsTranslationEngine, private val 
     val languages get() = engine.languages
     private val request = Mutex()
     private val lineBreak = Regex("\\s*\\R\\s*")
+    private val memoryCache = object : LinkedHashMap<String, List<String>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<String>>?): Boolean = size > 64
+    }
 
     suspend fun clearCache() = withContext(Dispatchers.IO) {
-        request.withLock { cache.clear() }
+        request.withLock {
+            synchronized(memoryCache) { memoryCache.clear() }
+            cache.clear()
+        }
     }
 
     suspend fun translate(lyrics: LyricsResult, source: String?, target: String): LyricsTranslationResult =
@@ -85,12 +91,20 @@ class LyricsTranslator(private val engine: LyricsTranslationEngine, private val 
             return LyricsTranslationResult.Unavailable("La letra supera el límite de longitud para traducir.")
         }
         val key = cacheKey(original, source, target)
+        synchronized(memoryCache) { memoryCache[key] }?.takeIf { it.size == original.size }?.let {
+            return LyricsTranslationResult.Ready(TranslatedLyrics(it))
+        }
         cache.read(key, original.size)?.let {
+            synchronized(memoryCache) { memoryCache[key] = it }
             return LyricsTranslationResult.Ready(TranslatedLyrics(it))
         }
         val detected = source ?: engine.detectLanguage(distinct.joinToString("\n").take(4_000))
             ?: return LyricsTranslationResult.Unavailable("No se pudo detectar el idioma. Elegí el idioma original.")
-        if (detected == target) return LyricsTranslationResult.Unavailable("La letra ya está en el idioma de destino.")
+        if (detected.equals(target, ignoreCase = true)) {
+            synchronized(memoryCache) { memoryCache[key] = original }
+            cache.write(key, original)
+            return LyricsTranslationResult.Ready(TranslatedLyrics(original))
+        }
         if (detected !in languages || target !in languages) {
             return LyricsTranslationResult.Unavailable("El motor no admite este idioma. Revisá el idioma original y el destino.")
         }
@@ -102,6 +116,7 @@ class LyricsTranslator(private val engine: LyricsTranslationEngine, private val 
         }
         val byLine = distinct.zip(translated.map { lineBreak.replace(it.trim(), " ") }).toMap()
         val aligned = original.map { byLine[it] ?: it }
+        synchronized(memoryCache) { memoryCache[key] = aligned }
         cache.write(key, aligned)
         return LyricsTranslationResult.Ready(TranslatedLyrics(aligned))
     }

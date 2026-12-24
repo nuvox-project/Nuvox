@@ -434,6 +434,17 @@ class TubeViewModel(application: Application) : AndroidViewModel(application) {
                 for (download in downloads.first()) {
                     download.legacyTubeSibling(directory)?.let { DownloadsStore.restoreDownload(application, it) }
                 }
+                // Publicamos en Music/NuvoxTube o Movies/NuvoxTube las descargas existentes que aún solo estaban en Android/data
+                for (download in downloads.first()) {
+                    val localFile = File(download.localPath)
+                    if (localFile.isFile) {
+                        publishTubeMediaToPublicStorage(application, localFile, isVideo = download.isVideo)
+                    }
+                }
+                // Limpiamos archivos temporales .part huérfanos de sesiones interrumpidas (> 2 horas)
+                val staleCutoff = System.currentTimeMillis() - 2L * 60 * 60 * 1000
+                directory.listFiles { f -> f.isFile && f.name.endsWith(".part") && f.lastModified() < staleCutoff }
+                    ?.forEach { runCatching { it.delete() } }
             } catch (e: IOException) {
                 android.util.Log.w("NuvoxTube", "No se pudieron recuperar las variantes anteriores", e)
             }
@@ -495,9 +506,12 @@ class TubeViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteDownload(video: TubeVideo) {
         viewModelScope.launch {
             val item = downloads.first().find { it.videoId == video.id && it.localPath == video.localPath }
-            if (item != null && !DownloadsStore.deleteDownloadedFile(getApplication(), item)) {
-                android.widget.Toast.makeText(getApplication(), "No se pudo eliminar la descarga", android.widget.Toast.LENGTH_SHORT).show()
-                return@launch
+            if (item != null) {
+                deleteTubePublicMedia(getApplication(), item)
+                if (!DownloadsStore.deleteDownloadedFile(getApplication(), item)) {
+                    android.widget.Toast.makeText(getApplication(), "No se pudo eliminar la descarga", android.widget.Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
             }
             if (_state.value.mode == FeedMode.LIBRARY && _state.value.librarySection == LibrarySection.DOWNLOADS) {
                 reloadCurrent()

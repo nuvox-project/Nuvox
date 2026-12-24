@@ -22,7 +22,11 @@ data class DownloadedSong(
     /** Nombre de la playlist de origen, tal como se mostraba en la UI. */
     val playlistName: String? = null,
     /** Thumbnail de portada de la playlist, usado para el encabezado de carpeta. */
-    val playlistThumbnail: String? = null
+    val playlistThumbnail: String? = null,
+    /** ID externo de la pista en su plataforma de origen (Spotify/Deezer/Archive/etc.). */
+    val sourceId: String? = null,
+    /** Código ISRC internacional si estaba disponible al descargar. */
+    val isrc: String? = null
 )
 
 object DownloadsStore {

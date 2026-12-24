@@ -139,6 +139,19 @@ Dejar una ⭐ en el [repositorio](https://github.com/nuvox-project/Nuvox) tambi�
 
 ---
 
+## Créditos y agradecimientos
+
+Nuvox es posible gracias al ecosistema de software libre. Agradecemos especialmente a los siguientes proyectos y comunidades:
+
+- [**ReChord** (anteriormente BitChord)](https://github.com/kushagrasinghx/ReChord) (GPL-3.0) — inspiración arquitectónica y referencias de diseño para validación de contenedores en descargas, caché inteligente de audio en disco, letras multi-proveedor, crossfade superpuesto con doble reproductor, persistencia incremental de colas y recuperación de streams.
+- [**NewPipeExtractor**](https://github.com/TeamNewPipe/NewPipeExtractor) — extracción de streams y metadatos públicos sin depender de servicios propietarios.
+- [**AndroidX Media3 / ExoPlayer**](https://github.com/androidx/media) — motor de reproducción multimedia y sesiones en Android.
+- [**LRCLIB**](https://lrclib.net/) y [**SimpMusic Lyrics**](https://simpmusic.org/) — catálogos abiertos y comunitarios de letras sincronizadas.
+- [**SponsorBlock**](https://sponsor.ajay.app/) — base comunitaria para omitir segmentos patrocinados.
+- [**Compose Multiplatform**](https://www.jetbrains.com/lp/compose-multiplatform/) y [**mpv / libmpv**](https://mpv.io/) — interfaz multiplataforma y motor nativo de reproducción en Nuvox Desktop.
+
+---
+
 ## Aviso legal y licencia
 
 Nuvox es un proyecto independiente de código abierto y **no está afiliado, patrocinado ni respaldado por Google, YouTube ni Spotify**. Distribuido bajo licencia [**GNU General Public License v3.0 (GPL-3.0)**](LICENSE).

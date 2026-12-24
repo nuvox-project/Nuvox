@@ -18,6 +18,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AddCircleOutline
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
@@ -61,6 +62,7 @@ import coil.request.ImageRequest
 import coil.request.SuccessResult
 import com.marco.nuvox.data.AlbumOrPlaylistDetails
 import com.marco.nuvox.data.AlbumsStore
+import com.marco.nuvox.data.AppSettings
 import com.marco.nuvox.data.MixedSearchItem
 import com.marco.nuvox.data.SearchKind
 import com.marco.nuvox.data.FavoritesStore
@@ -78,6 +80,7 @@ import com.marco.nuvox.data.DownloadsStore
 import com.marco.nuvox.data.downloadSong
 import com.marco.nuvox.data.toFavoriteSong
 import com.marco.nuvox.data.toSearchResult
+import com.marco.nuvox.player.SimilarSongsEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -357,6 +360,35 @@ fun PlaylistDetailScreen(
         }
         val duplicateCount = remember(songsAsResults) {
             songsAsResults.size - songsAsResults.distinctBy { it.videoId }.size
+        }
+
+        var recommendedSongs by remember(playlistId) { mutableStateOf<List<SearchResult>>(emptyList()) }
+        var isLoadingRecommendations by remember(playlistId) { mutableStateOf(false) }
+        LaunchedEffect(playlistId, songsAsResults, localPlaylist) {
+            recommendedSongs = emptyList()
+            val seed = songsAsResults.firstOrNull()
+            if (localPlaylist != null && seed != null) {
+                isLoadingRecommendations = true
+                recommendedSongs = try {
+                    withContext(Dispatchers.IO) {
+                        SimilarSongsEngine.generate(
+                            context = context,
+                            seed = seed,
+                            limit = 12,
+                            useHistory = !AppSettings.incognitoMode,
+                            exclude = songsAsResults
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    emptyList()
+                } finally {
+                    isLoadingRecommendations = false
+                }
+            } else {
+                isLoadingRecommendations = false
+            }
         }
 
         val coverThumbnail = catalogHeader?.thumbnail?.takeIf { it.isNotBlank() }
@@ -732,6 +764,95 @@ fun PlaylistDetailScreen(
             }
 
             // --- TAMBIÉN TE PUEDE GUSTAR ---
+            if (localPlaylist != null && inPlaylistQuery.isBlank() &&
+                (isLoadingRecommendations || recommendedSongs.isNotEmpty())
+            ) {
+                item(key = "recommended_songs_$playlistId") {
+                    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                        Spacer(modifier = Modifier.height(24.dp))
+                        Text(
+                            text = "Canciones recomendadas",
+                            color = Color.White,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        Text(
+                            text = "Agregá solo las que te gusten.",
+                            color = Color(0xFFB3B3B3),
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(top = 3.dp, bottom = 10.dp)
+                        )
+                        if (isLoadingRecommendations && recommendedSongs.isEmpty()) {
+                            CircularProgressIndicator(
+                                color = Color(0xFF1ED760),
+                                modifier = Modifier.size(22.dp).align(Alignment.CenterHorizontally),
+                                strokeWidth = 2.dp
+                            )
+                        }
+                        recommendedSongs.forEachIndexed { index, recommendation ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onSongClick(recommendedSongs, index) }
+                                    .padding(vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                AsyncImage(
+                                    model = recommendation.thumbnail,
+                                    contentDescription = recommendation.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.size(48.dp).clip(RoundedCornerShape(6.dp)).background(Color(0xFF2A2A2A))
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        recommendation.title,
+                                        color = Color.White,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        recommendation.artist,
+                                        color = Color(0xFFB3B3B3),
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                IconButton(onClick = {
+                                    coroutineScope.launch {
+                                        val added = withContext(Dispatchers.IO) {
+                                            PlaylistsStore.addSongsToPlaylist(
+                                                context,
+                                                playlistId,
+                                                listOf(recommendation.toFavoriteSong())
+                                            )
+                                        }
+                                        if (added == null) {
+                                            snackbarHostState.showSnackbar("No se pudo agregar la canción")
+                                        } else if (added == 0) {
+                                            snackbarHostState.showSnackbar("La canción ya está en esta playlist")
+                                        } else {
+                                            recommendedSongs = recommendedSongs.filterNot { it.videoId == recommendation.videoId }
+                                            snackbarHostState.showSnackbar("Agregada a ${localPlaylist.name}")
+                                        }
+                                    }
+                                }) {
+                                    Icon(
+                                        Icons.Rounded.AddCircleOutline,
+                                        contentDescription = "Agregar ${recommendation.title} a ${localPlaylist.name}",
+                                        tint = Color.White
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if (relatedItems.isNotEmpty() && inPlaylistQuery.isBlank() && onRelatedClick != null) {
                 item(key = "related_section") {
                     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
