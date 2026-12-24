@@ -29,6 +29,9 @@ internal object DesktopPreferences {
     private const val KEY_TRACK_LYRICS_OFFSETS = "trackLyricsOffsets"
     private const val KEY_PREFER_HIFI_FLAC = "preferHiFiFlac"
     private const val KEY_CUSTOM_HIFI_MIRROR_URL = "customHiFiMirrorUrl"
+    private const val KEY_CONNECT_ENABLED = "connectEnabled"
+    private const val KEY_CONNECT_GUEST_MODE = "connectGuestMode"
+    private const val KEY_CONNECT_PREFERRED_IP = "connectPreferredIp"
     private const val MAX_TRACK_LYRICS_OFFSETS = 500
 
     const val LYRICS_OFFSET_MIN_MS = -15_000L
@@ -83,6 +86,12 @@ internal object DesktopPreferences {
     var equalizerCustomProfiles by mutableStateOf(readCustomProfiles(store))
         private set
     var trackLyricsOffsets by mutableStateOf(readTrackLyricsOffsets(store))
+        private set
+    var connectEnabled by mutableStateOf(store.getBoolean(KEY_CONNECT_ENABLED, false))
+        private set
+    var connectGuestMode by mutableStateOf(store.getBoolean(KEY_CONNECT_GUEST_MODE, false))
+        private set
+    var connectPreferredIp by mutableStateOf(store.getString(KEY_CONNECT_PREFERRED_IP).orEmpty())
         private set
 
     val equalizerState: DesktopEqualizerState
@@ -197,6 +206,25 @@ internal object DesktopPreferences {
     fun updateShowWelcomeOnStartup(value: Boolean) {
         store.edit { putBoolean(KEY_SHOW_WELCOME_ON_STARTUP, value) }
         showWelcomeOnStartup = value
+    }
+
+    fun updateConnectEnabled(value: Boolean) {
+        store.edit { putBoolean(KEY_CONNECT_ENABLED, value) }
+        connectEnabled = value
+    }
+
+    fun updateConnectGuestMode(value: Boolean) {
+        store.edit { putBoolean(KEY_CONNECT_GUEST_MODE, value) }
+        connectGuestMode = value
+    }
+
+    fun updateConnectPreferredIp(ip: String) {
+        val clean = ip.trim()
+        store.edit {
+            if (clean.isEmpty()) remove(KEY_CONNECT_PREFERRED_IP)
+            else putString(KEY_CONNECT_PREFERRED_IP, clean)
+        }
+        connectPreferredIp = clean
     }
 
     fun updateEqualizerEnabled(enabled: Boolean) {
@@ -469,6 +497,9 @@ internal object DesktopPreferences {
         equalizerStereoWidth = readStereoWidth(s)
         equalizerVocalAttenuation = s.getBoolean(KEY_EQ_VOCAL_ATTENUATION, false)
         trackLyricsOffsets = readTrackLyricsOffsets(s)
+        connectEnabled = s.getBoolean(KEY_CONNECT_ENABLED, false)
+        connectGuestMode = s.getBoolean(KEY_CONNECT_GUEST_MODE, false)
+        connectPreferredIp = s.getString(KEY_CONNECT_PREFERRED_IP).orEmpty()
     }
 
     private fun readPresetId(

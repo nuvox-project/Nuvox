@@ -4369,6 +4369,10 @@ private fun App(
     onFactoryReset: (Boolean, List<DesktopResetDownload>) -> String?,
 ) {
     var showAccount by remember { mutableStateOf(false) }
+    var showConnectDialog by remember { mutableStateOf(false) }
+    val connectScope = rememberCoroutineScope()
+    val connectController = remember(player) { DesktopConnectController(player, connectScope) }
+    DisposableEffect(connectController) { onDispose { connectController.close() } }
     var showWelcomeCover by remember {
         mutableStateOf(
             shouldShowWelcomeCover(
@@ -4583,7 +4587,10 @@ private fun App(
                 onParty = { searchState.listOpen = false; onPartyMode(true) },
                 onSelect = { navigate(it) },
                 onDownloads = { navigate(2, listOf(Route.Downloads)) },
-                onImportLink = { spotifyImportLink = "" }
+                onImportLink = { spotifyImportLink = "" },
+                connectEnabled = connectController.enabled,
+                connectCount = connectController.sessions.size,
+                onConnect = { showConnectDialog = true }
             ) {
                 GlobalSearchBar(
                     state = searchState,
@@ -4772,6 +4779,9 @@ private fun App(
                 }
             }
             if (!tubeWatchVisible && showAccount) AccountDialog(account) { showAccount = false }
+            if (!tubeWatchVisible && showConnectDialog) {
+                DesktopConnectDialog(controller = connectController) { showConnectDialog = false }
+            }
             if (!tubeWatchVisible && player.current != null) PlayerBar(
                 player = player,
                 favs = favs,
@@ -4780,7 +4790,10 @@ private fun App(
                 onPanel = { panel = if (panel == it) 0 else it },
                 onExpand = { expandedPlayer = true },
                 onOpenKaraoke = { karaokeMode = true },
-                onOpenRoute = { r -> navigate(section, listOf(r)) }
+                onOpenRoute = { r -> navigate(section, listOf(r)) },
+                connectEnabled = connectController.enabled,
+                connectCount = connectController.sessions.size,
+                onOpenConnect = { showConnectDialog = true }
             ) { src ->
                 when {
                     src.route != null -> navigate(src.section ?: section, listOf(src.route))
@@ -5965,6 +5978,9 @@ private fun DesktopTopBar(
     onSelect: (Int) -> Unit,
     onDownloads: () -> Unit,
     onImportLink: () -> Unit = {},
+    connectEnabled: Boolean = false,
+    connectCount: Int = 0,
+    onConnect: () -> Unit = {},
     search: @Composable () -> Unit
 ) {
     val destinations = listOf(0 to "Inicio", 3 to "Explorar", 4 to "Tube", -1 to "Fiesta", 5 to "Ajustes")
@@ -5991,13 +6007,16 @@ private fun DesktopTopBar(
     val quickActions: @Composable () -> Unit = {
         var quickMenu by remember { mutableStateOf(false) }
         if (DesktopLayoutPreferences.showQuickActions) {
+            DesktopConnectButton(enabled = connectEnabled, connectedCount = connectCount, onClick = onConnect)
             TopBarAction(Icons.Filled.Link, "Importar link", onImportLink)
             TopBarAction(Icons.Filled.LibraryMusic, "Biblioteca") { onSelect(2) }
             TopBarAction(Icons.Filled.Download, "Descargas", onDownloads)
         } else {
+            DesktopConnectButton(enabled = connectEnabled, connectedCount = connectCount, onClick = onConnect)
             Box {
                 TopBarAction(Icons.Filled.MoreVert, "Accesos rápidos") { quickMenu = true }
                 DropdownMenu(quickMenu, { quickMenu = false }) {
+                    DropdownMenuItem({ Text("Nuvox Connect") }, { quickMenu = false; onConnect() })
                     DropdownMenuItem({ Text("Importar link") }, { quickMenu = false; onImportLink() })
                     DropdownMenuItem({ Text("Biblioteca") }, { quickMenu = false; onSelect(2) })
                     DropdownMenuItem({ Text("Descargas") }, { quickMenu = false; onDownloads() })
@@ -8193,6 +8212,9 @@ private fun PlayerBar(
     onExpand: () -> Unit = {},
     onOpenKaraoke: () -> Unit = {},
     onOpenRoute: (Route) -> Unit,
+    connectEnabled: Boolean = false,
+    connectCount: Int = 0,
+    onOpenConnect: () -> Unit = {},
     onSourceClick: (PlaySource) -> Unit
 ) {
     val song = player.current ?: return
@@ -8311,6 +8333,7 @@ private fun PlayerBar(
                     }
                 }
             }
+            DesktopConnectButton(enabled = connectEnabled, connectedCount = connectCount, onClick = onOpenConnect)
             PlayerIcon(Icons.Filled.Mic, "Letra", panel == 2) { onPanel(2) }
             PlayerIcon(Icons.Filled.Fullscreen, "Modo Karaoke", false, onOpenKaraoke)
             PlayerIcon(Icons.AutoMirrored.Filled.QueueMusic, "Cola", panel == 1) { onPanel(1) }
