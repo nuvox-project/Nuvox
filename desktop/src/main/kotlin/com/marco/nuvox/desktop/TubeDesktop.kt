@@ -3,6 +3,7 @@ import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material.icons.rounded.Refresh
 
 import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -35,10 +36,22 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -46,11 +59,13 @@ import androidx.compose.ui.unit.sp
 import com.marco.nuvox.data.KeyValueStores
 import com.marco.nuvoxtube.*
 import kotlinx.coroutines.*
+import java.awt.Desktop
 import java.awt.Toolkit
 import java.awt.Window
 import java.awt.datatransfer.StringSelection
 import java.io.File
 import java.io.IOException
+import java.net.URI
 
 internal data class TubeVideoRequest(
     val video: TubeVideo,
@@ -153,7 +168,8 @@ internal fun TubeDesktop(
     onSearchConsumed: () -> Unit,
     onQueryCleared: () -> Unit,
     isFullScreen: Boolean = false,
-    onFullScreenChange: (Boolean) -> Unit = {}
+    onFullScreenChange: (Boolean) -> Unit = {},
+    onMiniPlayer: (() -> Unit)? = null
 ) {
     val library = state.library
     var tab by remember { mutableStateOf("Inicio") }
@@ -433,6 +449,19 @@ internal fun TubeDesktop(
                     }
                 }
             }
+            val seekToPosition: (Long) -> Unit = { positionMs ->
+                playback.seek?.invoke(positionMs)
+            }
+            val openRichLink: (TubeTextToken.Link) -> Unit = { link ->
+                watchScope.launch(Dispatchers.IO) {
+                    val opened = openExternalUrl(link.url)
+                    if (!opened) {
+                        withContext(Dispatchers.Main) {
+                            state.notice = "No se pudo abrir el enlace en el navegador."
+                        }
+                    }
+                }
+            }
             val watchInfoContent: @Composable () -> Unit = {
                 TubeWatchInfoSection(
                     title = video.title,
@@ -455,7 +484,9 @@ internal fun TubeDesktop(
                     onCopyLink = { copy(video) },
                     views = resolvedViews,
                     published = resolvedPublished,
-                    description = resolvedDescription
+                    description = resolvedDescription,
+                    onSeekTo = seekToPosition,
+                    onOpenLink = openRichLink
                 )
             }
             val sidePanelContent: @Composable (Boolean, Modifier) -> Unit = { scrollable, panelModifier ->
@@ -475,6 +506,8 @@ internal fun TubeDesktop(
                     onRemoveQueue = { state.queue.remove(it) },
                     onQueue = ::enqueue,
                     actionsFor = sideMenuActionsFor,
+                    onSeekTo = seekToPosition,
+                    onOpenLink = openRichLink,
                     modifier = panelModifier
                 )
             }
@@ -512,6 +545,7 @@ internal fun TubeDesktop(
                         theaterMode = theaterMode,
                         onToggleTheater = if (isShort) null else toggleTheater,
                         onAutoNextChange = { autoNextEnabled = it },
+                        onMiniPlayer = onMiniPlayer,
                         showMetadata = isShort,
                         stageHeight = stageHeight
                     ) {
@@ -528,7 +562,14 @@ internal fun TubeDesktop(
                 },
                 watchInfo = watchInfoContent,
                 comments = {
-                    if (!isLocal) TubeCommentsSection(commentsState, scrollable = false)
+                    if (!isLocal) {
+                        TubeCommentsSection(
+                            commentsState,
+                            scrollable = false,
+                            onSeekTo = seekToPosition,
+                            onOpenLink = openRichLink
+                        )
+                    }
                 },
                 sidePanel = sidePanelContent
             )
@@ -1043,6 +1084,212 @@ internal fun filterRelatedVideos(
 internal fun shouldCollapseDescription(description: String): Boolean =
     description.isNotBlank() && (description.lines().size > 3 || description.length > 180)
 
+internal data class DescriptionTimestamp(
+    val range: IntRange,
+    val label: String,
+    val positionMs: Long
+)
+
+internal sealed interface TubeTextToken {
+    val range: IntRange
+    val displayText: String
+
+    data class Timestamp(
+        override val range: IntRange,
+        override val displayText: String,
+        val positionMs: Long
+    ) : TubeTextToken
+
+    data class Link(
+        override val range: IntRange,
+        override val displayText: String,
+        val url: String,
+        val youtubeVideoId: String? = null
+    ) : TubeTextToken
+}
+
+private val descriptionTimestampRegex = Regex("(?<!\\d)(\\d{1,2}):(\\d{2})(?::(\\d{2}))?(?!\\d)")
+private val clickableUrlRegex = Regex("""(?i)(?<![\w/.@])((?:https?://|www\.)[^\s<>"']+)""")
+private val youtubeVideoIdPattern = Regex("^[A-Za-z0-9_-]{11}$")
+
+internal fun parseDescriptionTimestamps(description: String): List<DescriptionTimestamp> {
+    if (description.isBlank()) return emptyList()
+    return buildList {
+        for (match in descriptionTimestampRegex.findAll(description)) {
+            val first = match.groupValues[1].toLongOrNull() ?: continue
+            val second = match.groupValues[2].toLongOrNull() ?: continue
+            val third = match.groupValues[3].takeIf { it.isNotEmpty() }?.toLongOrNull()
+            val totalSeconds = if (third != null) {
+                if (second >= 60L || third >= 60L) continue
+                first * 3_600L + second * 60L + third
+            } else {
+                if (second >= 60L) continue
+                first * 60L + second
+            }
+            add(
+                DescriptionTimestamp(
+                    range = match.range,
+                    label = match.value,
+                    positionMs = totalSeconds * 1_000L
+                )
+            )
+        }
+    }
+}
+
+internal fun normalizeClickableUrl(raw: String): String? {
+    val trimmed = raw.trim()
+    if (trimmed.isBlank()) return null
+    val startsWithWww = trimmed.startsWith("www.", ignoreCase = true)
+    val candidate = if (startsWithWww) "https://$trimmed" else trimmed
+    val uri = runCatching { URI(candidate) }.getOrNull() ?: return null
+    val scheme = uri.scheme?.lowercase() ?: return null
+    if (scheme != "http" && scheme != "https") return null
+    val host = uri.host?.trim().orEmpty()
+    if (host.isBlank()) return null
+    if (startsWithWww && host.removePrefix("www.").none { it == '.' }) return null
+    return candidate
+}
+
+internal fun extractYouTubeVideoId(url: String): String? {
+    val normalized = normalizeClickableUrl(url) ?: return null
+    val uri = runCatching { URI(normalized) }.getOrNull() ?: return null
+    val host = uri.host?.lowercase()
+        ?.removePrefix("www.")
+        ?.removePrefix("m.")
+        ?.removePrefix("music.")
+        ?: return null
+    return when (host) {
+        "youtu.be" -> uri.path.orEmpty().trim('/').substringBefore('/').takeIf { youtubeVideoIdPattern.matches(it) }
+        "youtube.com" -> {
+            val path = uri.path.orEmpty()
+            when {
+                path == "/watch" -> uri.rawQuery.orEmpty()
+                    .split('&')
+                    .firstOrNull { it.startsWith("v=") }
+                    ?.substringAfter("v=")
+                    ?.substringBefore('#')
+                    ?.takeIf { youtubeVideoIdPattern.matches(it) }
+                path.startsWith("/shorts/") -> path.removePrefix("/shorts/").substringBefore('/').takeIf { youtubeVideoIdPattern.matches(it) }
+                path.startsWith("/live/") -> path.removePrefix("/live/").substringBefore('/').takeIf { youtubeVideoIdPattern.matches(it) }
+                path.startsWith("/embed/") -> path.removePrefix("/embed/").substringBefore('/').takeIf { youtubeVideoIdPattern.matches(it) }
+                else -> null
+            }
+        }
+        else -> null
+    }
+}
+
+internal fun parseClickableUrls(text: String): List<TubeTextToken.Link> {
+    if (text.isBlank()) return emptyList()
+    return buildList {
+        for (match in clickableUrlRegex.findAll(text)) {
+            val start = match.range.first
+            var endExclusive = match.range.last + 1
+            while (endExclusive > start) {
+                val ch = text[endExclusive - 1]
+                val current = text.substring(start, endExclusive)
+                val shouldTrim = when (ch) {
+                    '.', ',', ';', ':', '!', '?', '"', '\'', '<', '>' -> true
+                    ')' -> current.count { it == ')' } > current.count { it == '(' }
+                    ']' -> current.count { it == ']' } > current.count { it == '[' }
+                    '}' -> current.count { it == '}' } > current.count { it == '{' }
+                    else -> false
+                }
+                if (shouldTrim) endExclusive-- else break
+            }
+            if (endExclusive <= start) continue
+            val raw = text.substring(start, endExclusive)
+            val normalized = normalizeClickableUrl(raw) ?: continue
+            add(
+                TubeTextToken.Link(
+                    range = start until endExclusive,
+                    displayText = raw,
+                    url = normalized,
+                    youtubeVideoId = extractYouTubeVideoId(normalized)
+                )
+            )
+        }
+    }
+}
+
+internal fun parseTubeRichTextTokens(text: String): List<TubeTextToken> {
+    if (text.isBlank()) return emptyList()
+    val links = parseClickableUrls(text)
+    val timestamps = parseDescriptionTimestamps(text)
+        .filter { ts -> links.none { link -> ts.range.first <= link.range.last && link.range.first <= ts.range.last } }
+        .map { TubeTextToken.Timestamp(it.range, it.label, it.positionMs) }
+    return (links + timestamps).sortedBy { it.range.first }
+}
+
+internal fun openExternalUrl(rawUrl: String): Boolean {
+    val normalized = normalizeClickableUrl(rawUrl) ?: return false
+    val uri = runCatching { URI(normalized) }.getOrNull() ?: return false
+    return runCatching {
+        if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
+            Desktop.getDesktop().browse(uri)
+            true
+        } else {
+            false
+        }
+    }.getOrElse { false }
+}
+
+internal fun commentAuthorInitial(author: String): String {
+    val cleaned = author.trim().trimStart('@').trim()
+    val ch = cleaned.firstOrNull { it.isLetterOrDigit() } ?: cleaned.firstOrNull()
+    return ch?.uppercase() ?: "?"
+}
+
+internal fun normalizeAvatarUrl(url: String): String {
+    val trimmed = url.trim()
+    return when {
+        trimmed.startsWith("//") -> "https:$trimmed"
+        else -> trimmed
+    }
+}
+
+private val commentAvatarPalette = listOf(
+    Color(0xFF2E5A4F) to Color(0xFFA7F3D0),
+    Color(0xFF314A73) to Color(0xFFBFDBFE),
+    Color(0xFF563B6E) to Color(0xFFE9D5FF),
+    Color(0xFF6B4232) to Color(0xFFFED7AA),
+    Color(0xFF5E3A4D) to Color(0xFFFBCFE8),
+    Color(0xFF3E5634) to Color(0xFFD9F99D),
+    Color(0xFF2F5360) to Color(0xFFA5F3FC),
+    Color(0xFF5F4E2D) to Color(0xFFFEF08A)
+)
+
+@Composable
+private fun TubeCommentAvatar(avatarUrl: String, author: String, size: Dp) {
+    val normalized = remember(avatarUrl) { normalizeAvatarUrl(avatarUrl) }
+    val initial = remember(author) { commentAuthorInitial(author) }
+    val (bgColor, fgColor) = remember(author) {
+        val hash = author.trim().lowercase().hashCode()
+        val idx = ((hash % commentAvatarPalette.size) + commentAvatarPalette.size) % commentAvatarPalette.size
+        commentAvatarPalette[idx]
+    }
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(bgColor),
+        contentAlignment = Alignment.Center
+    ) {
+        val bitmap = if (normalized.isNotBlank()) rememberRemoteImage(normalized) else null
+        if (bitmap != null) {
+            Image(bitmap, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        } else {
+            Text(
+                text = initial,
+                color = fgColor,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold
+            )
+        }
+    }
+}
+
 internal fun nextTheaterMode(current: Boolean, isShort: Boolean, isFullScreen: Boolean): Boolean =
     if (isShort || isFullScreen) false else !current
 
@@ -1242,7 +1489,9 @@ private fun TubeWatchInfoSection(
     onCopyLink: () -> Unit,
     views: String,
     published: String,
-    description: String
+    description: String,
+    onSeekTo: ((Long) -> Unit)? = null,
+    onOpenLink: ((TubeTextToken.Link) -> Unit)? = null
 ) {
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1353,7 +1602,13 @@ private fun TubeWatchInfoSection(
                 }
             }
         }
-        TubeDescriptionCard(views = views, published = published, description = description)
+        TubeDescriptionCard(
+            views = views,
+            published = published,
+            description = description,
+            onSeekTo = onSeekTo,
+            onOpenLink = onOpenLink
+        )
     }
 }
 
@@ -1389,7 +1644,123 @@ private fun TubePillAction(
 }
 
 @Composable
-private fun TubeDescriptionCard(views: String, published: String, description: String) {
+private fun TubeRichText(
+    text: String,
+    style: TextStyle,
+    onSeekTo: ((Long) -> Unit)? = null,
+    onOpenLink: ((TubeTextToken.Link) -> Unit)? = null,
+    maxLines: Int = Int.MAX_VALUE,
+    overflow: TextOverflow = TextOverflow.Clip,
+    modifier: Modifier = Modifier
+) {
+    val colors = MaterialTheme.colorScheme
+    val currentSeekTo by rememberUpdatedState(onSeekTo)
+    val currentOpenLink by rememberUpdatedState(onOpenLink)
+    val tokens = remember(text) { parseTubeRichTextTokens(text) }
+    val annotated = remember(text, tokens, colors.primary, onSeekTo != null, onOpenLink != null) {
+        buildAnnotatedString {
+            append(text)
+            val timestampStyles = TextLinkStyles(
+                style = SpanStyle(color = colors.primary, fontWeight = FontWeight.SemiBold),
+                hoveredStyle = SpanStyle(
+                    color = colors.primary,
+                    fontWeight = FontWeight.Bold,
+                    textDecoration = TextDecoration.Underline
+                )
+            )
+            val urlStyles = TextLinkStyles(
+                style = SpanStyle(
+                    color = colors.primary,
+                    textDecoration = TextDecoration.Underline
+                ),
+                hoveredStyle = SpanStyle(
+                    color = colors.primary,
+                    fontWeight = FontWeight.SemiBold,
+                    textDecoration = TextDecoration.Underline
+                )
+            )
+            tokens.forEach { token ->
+                when (token) {
+                    is TubeTextToken.Timestamp -> if (onSeekTo != null) {
+                        addLink(
+                            LinkAnnotation.Clickable(
+                                tag = "ts:${token.positionMs}",
+                                styles = timestampStyles
+                            ) {
+                                currentSeekTo?.invoke(token.positionMs)
+                            },
+                            start = token.range.first,
+                            end = token.range.last + 1
+                        )
+                    }
+                    is TubeTextToken.Link -> if (onOpenLink != null) {
+                        addLink(
+                            LinkAnnotation.Clickable(
+                                tag = "url:${token.url}",
+                                styles = urlStyles
+                            ) {
+                                currentOpenLink?.invoke(token)
+                            },
+                            start = token.range.first,
+                            end = token.range.last + 1
+                        )
+                    }
+                }
+            }
+        }
+    }
+    var layoutResult by remember(text) { mutableStateOf<TextLayoutResult?>(null) }
+    var hoveringLink by remember(text) { mutableStateOf(false) }
+
+    Text(
+        text = annotated,
+        style = style,
+        maxLines = maxLines,
+        overflow = overflow,
+        onTextLayout = { layoutResult = it },
+        modifier = modifier
+            .pointerHoverIcon(if (hoveringLink) PointerIcon.Hand else PointerIcon.Default)
+            .pointerInput(annotated) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        when (event.type) {
+                            PointerEventType.Move, PointerEventType.Enter -> {
+                                val pos = event.changes.firstOrNull()?.position
+                                val layout = layoutResult
+                                hoveringLink = if (pos != null && layout != null && annotated.isNotEmpty()) {
+                                    val line = layout.getLineForVerticalPosition(pos.y)
+                                    val withinLine = line in 0 until layout.lineCount &&
+                                        pos.x >= layout.getLineLeft(line) &&
+                                        pos.x <= layout.getLineRight(line)
+                                    if (withinLine) {
+                                        val offset = layout.getOffsetForPosition(pos)
+                                            .coerceIn(0, annotated.length - 1)
+                                        annotated.getLinkAnnotations(offset, offset + 1).isNotEmpty()
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                            PointerEventType.Exit -> hoveringLink = false
+                            else -> Unit
+                        }
+                    }
+                }
+            }
+    )
+}
+
+@Composable
+private fun TubeDescriptionCard(
+    views: String,
+    published: String,
+    description: String,
+    onSeekTo: ((Long) -> Unit)? = null,
+    onOpenLink: ((TubeTextToken.Link) -> Unit)? = null
+) {
     val colors = MaterialTheme.colorScheme
     val meta = listOf(views, published).filter(String::isNotBlank).joinToString("  •  ")
     if (meta.isBlank() && description.isBlank()) return
@@ -1404,7 +1775,6 @@ private fun TubeDescriptionCard(views: String, published: String, description: S
         Column(
             Modifier
                 .fillMaxWidth()
-                .then(if (collapsible) Modifier.clickable { expanded = !expanded } else Modifier)
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
@@ -1412,10 +1782,11 @@ private fun TubeDescriptionCard(views: String, published: String, description: S
                 Text(meta, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
             }
             if (description.isNotBlank()) {
-                Text(
-                    description,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.onSurface.copy(alpha = 0.90f),
+                TubeRichText(
+                    text = description,
+                    style = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface.copy(alpha = 0.90f)),
+                    onSeekTo = onSeekTo,
+                    onOpenLink = onOpenLink,
                     maxLines = if (expanded) Int.MAX_VALUE else 3,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -1425,7 +1796,11 @@ private fun TubeDescriptionCard(views: String, published: String, description: S
                     if (expanded) "Mostrar menos" else "…más",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
-                    color = colors.primary
+                    color = colors.primary,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { expanded = !expanded }
+                        .padding(vertical = 2.dp, horizontal = 2.dp)
                 )
             }
         }
@@ -1436,6 +1811,8 @@ private fun TubeDescriptionCard(views: String, published: String, description: S
 private fun TubeCommentsSection(
     state: TubeCommentsState,
     scrollable: Boolean,
+    onSeekTo: ((Long) -> Unit)? = null,
+    onOpenLink: ((TubeTextToken.Link) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val colors = MaterialTheme.colorScheme
@@ -1469,7 +1846,12 @@ private fun TubeCommentsSection(
                 }
                 else -> {
                     items(state.comments, key = { it.id }) { comment ->
-                        TubeCommentItem(comment, state)
+                        TubeCommentItem(
+                            comment = comment,
+                            state = state,
+                            onSeekTo = onSeekTo,
+                            onOpenLink = onOpenLink
+                        )
                     }
                     if (state.loading) {
                         item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
@@ -1500,7 +1882,12 @@ private fun TubeCommentsSection(
                 state.comments.isEmpty() -> Text("Todavía no hay comentarios.", color = colors.onSurfaceVariant)
                 else -> {
                     state.comments.forEach { comment ->
-                        TubeCommentItem(comment, state)
+                        TubeCommentItem(
+                            comment = comment,
+                            state = state,
+                            onSeekTo = onSeekTo,
+                            onOpenLink = onOpenLink
+                        )
                     }
                     if (state.loading) {
                         LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -1514,17 +1901,23 @@ private fun TubeCommentsSection(
 }
 
 @Composable
-private fun TubeCommentItem(comment: TubeComment, state: TubeCommentsState, isReply: Boolean = false) {
+private fun TubeCommentItem(
+    comment: TubeComment,
+    state: TubeCommentsState,
+    isReply: Boolean = false,
+    onSeekTo: ((Long) -> Unit)? = null,
+    onOpenLink: ((TubeTextToken.Link) -> Unit)? = null
+) {
     val colors = MaterialTheme.colorScheme
     Row(
         Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.Top
     ) {
-        AccountAvatar(
-            comment.avatar,
-            comment.author.firstOrNull()?.uppercase(),
-            Modifier.size(if (isReply) 26.dp else 34.dp).clip(CircleShape)
+        TubeCommentAvatar(
+            avatarUrl = comment.avatar,
+            author = comment.author,
+            size = if (isReply) 26.dp else 34.dp
         )
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1557,7 +1950,15 @@ private fun TubeCommentItem(comment: TubeComment, state: TubeCommentsState, isRe
                     Icon(Icons.Filled.Favorite, "Con corazón del canal", Modifier.size(13.dp), tint = colors.primary)
                 }
             }
-            Text(comment.text, style = MaterialTheme.typography.bodyMedium, lineHeight = 20.sp)
+            TubeRichText(
+                text = comment.text,
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    color = colors.onSurface,
+                    lineHeight = 20.sp
+                ),
+                onSeekTo = onSeekTo,
+                onOpenLink = onOpenLink
+            )
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (comment.likes.isNotBlank()) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1606,7 +2007,13 @@ private fun TubeCommentItem(comment: TubeComment, state: TubeCommentsState, isRe
                             color = colors.onSurfaceVariant
                         )
                         else -> replies.forEach { reply ->
-                            TubeCommentItem(reply, state, isReply = true)
+                            TubeCommentItem(
+                                comment = reply,
+                                state = state,
+                                isReply = true,
+                                onSeekTo = onSeekTo,
+                                onOpenLink = onOpenLink
+                            )
                         }
                     }
                 }
@@ -1632,6 +2039,8 @@ private fun TubeWatchSidePanel(
     onRemoveQueue: (TubeVideo) -> Unit,
     onQueue: (TubeVideo) -> Unit,
     actionsFor: (TubeVideo) -> List<ContextMenuItem>,
+    onSeekTo: ((Long) -> Unit)? = null,
+    onOpenLink: ((TubeTextToken.Link) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val tabs = remember(isLocal) {
@@ -1641,35 +2050,77 @@ private fun TubeWatchSidePanel(
     val effectiveTab = if (selectedTab in tabs) selectedTab else TubeSideTab.ALL
     val queuedIds = remember(queue) { queue.map { it.id }.toSet() }
 
+    val chipScroll = rememberScrollState()
+    val chipScope = rememberCoroutineScope()
+    val fadeBg = MaterialTheme.colorScheme.surface
+
     Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).selectableGroup(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            tabs.forEach { itemTab ->
-                val selected = itemTab == effectiveTab
-                val text = when (itemTab) {
-                    TubeSideTab.CHANNEL -> if (channelName.isNotBlank()) "De $channelName" else itemTab.label
-                    else -> itemTab.label
-                }
-                FilterChip(
-                    selected = selected,
-                    onClick = { onSelectTab(itemTab) },
-                    label = {
-                        Text(
-                            text,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(max = 150.dp)
+        Box(Modifier.fillMaxWidth()) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(chipScroll)
+                    .pointerInput(chipScroll) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                if (event.type == PointerEventType.Scroll) {
+                                    val delta = event.changes.firstOrNull()?.scrollDelta ?: continue
+                                    val shift = if (delta.x != 0f) delta.x else delta.y
+                                    if (shift != 0f) {
+                                        chipScope.launch { chipScroll.animateScrollBy(shift * 56f) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .selectableGroup()
+                    .padding(end = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                tabs.forEach { itemTab ->
+                    val selected = itemTab == effectiveTab
+                    val text = when (itemTab) {
+                        TubeSideTab.CHANNEL -> if (channelName.isNotBlank()) "De $channelName" else itemTab.label
+                        else -> itemTab.label
+                    }
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onSelectTab(itemTab) },
+                        label = {
+                            Text(
+                                text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 150.dp)
+                            )
+                        },
+                        shape = CircleShape,
+                        border = null,
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.primary
                         )
-                    },
-                    shape = CircleShape,
-                    border = null,
-                    colors = FilterChipDefaults.filterChipColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                        selectedLabelColor = MaterialTheme.colorScheme.primary
                     )
+                }
+            }
+            if (chipScroll.canScrollBackward) {
+                Box(
+                    Modifier
+                        .align(Alignment.CenterStart)
+                        .width(22.dp)
+                        .height(36.dp)
+                        .background(Brush.horizontalGradient(listOf(fadeBg, Color.Transparent)))
+                )
+            }
+            if (chipScroll.canScrollForward) {
+                Box(
+                    Modifier
+                        .align(Alignment.CenterEnd)
+                        .width(30.dp)
+                        .height(36.dp)
+                        .background(Brush.horizontalGradient(listOf(Color.Transparent, fadeBg)))
                 )
             }
         }
@@ -1677,6 +2128,8 @@ private fun TubeWatchSidePanel(
             TubeCommentsSection(
                 commentsState,
                 scrollable = scrollable,
+                onSeekTo = onSeekTo,
+                onOpenLink = onOpenLink,
                 modifier = if (scrollable) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxWidth()
             )
         } else if (scrollable) {

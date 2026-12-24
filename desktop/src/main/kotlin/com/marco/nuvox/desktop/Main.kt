@@ -5,6 +5,7 @@ import androidx.compose.ui.res.loadImageBitmap
 import androidx.compose.ui.res.useResource
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -103,6 +104,7 @@ import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
@@ -1229,6 +1231,7 @@ fun main() {
                             },
                             tubeFullscreen = tubeFullscreen,
                             onTubeFullscreen = ::setTubeFullscreen,
+                            onToggleMiniPlayer = { if (miniVisible) dismissMini() else miniManual = true },
                             focusSearchTick = focusSearchTick,
                             navigationShortcut = navigationShortcut,
                             onShortcutHandled = { navigationShortcut = null },
@@ -3284,7 +3287,7 @@ private fun updateDesktopImageCacheLimit(mebibytes: Int) = synchronized(imageCac
 }
 
 @Composable
-private fun rememberRemoteImage(url: String): ImageBitmap? {
+internal fun rememberRemoteImage(url: String): ImageBitmap? {
     var bmp by remember(url) { mutableStateOf(synchronized(imageCache) { imageCache[url] }) }
     LaunchedEffect(url) {
         if (bmp == null && url.isNotBlank()) {
@@ -3315,7 +3318,7 @@ internal fun RemoteImage(
     }
 }
 
-private data class PlaybackArtwork(val bitmap: ImageBitmap?, val title: String?)
+internal data class PlaybackArtwork(val bitmap: ImageBitmap?, val title: String?)
 
 @Composable
 private fun rememberPlaybackArtwork(song: Song?): PlaybackArtwork {
@@ -3435,7 +3438,7 @@ private fun dominantColor(bmp: ImageBitmap): Color {
 }
 
 @Composable
-private fun rememberCoverTint(artwork: ImageBitmap?): Color {
+internal fun rememberCoverTint(artwork: ImageBitmap?): Color {
     val base = lerp(CardBg, Green, 0.12f)
     if (DesktopLayoutPreferences.reduceMotion) return base
     var coverColor by remember(artwork) { mutableStateOf<Color?>(null) }
@@ -4358,6 +4361,7 @@ private fun App(
     onToggleFullscreen: () -> Unit = {},
     tubeFullscreen: Boolean = false,
     onTubeFullscreen: (Boolean) -> Unit = {},
+    onToggleMiniPlayer: () -> Unit = {},
     focusSearchTick: Int,
     navigationShortcut: DesktopShortcut?,
     onShortcutHandled: () -> Unit,
@@ -4465,6 +4469,7 @@ private fun App(
     }
     var tubeWatching by remember { mutableStateOf(false) }
     var karaokeMode by remember { mutableStateOf(false) }
+    var expandedPlayer by remember { mutableStateOf(false) }
     var spotifyImportLink by remember { mutableStateOf<String?>(null) }
     spotifyImportLink?.let { link ->
         PlaylistImportDialog(
@@ -4515,6 +4520,9 @@ private fun App(
     LaunchedEffect(tubeFullscreen, tubeVisible) {
         if (tubeFullscreen && !tubeVisible) onTubeFullscreen(false)
     }
+    LaunchedEffect(player.current == null, tubeWatchVisible) {
+        if (player.current == null || tubeWatchVisible) expandedPlayer = false
+    }
     LaunchedEffect(focusSearchTick) {
         if (focusSearchTick != handledSearchFocus) {
             if (tubeWatching && section == 4) navigate(1)
@@ -4556,6 +4564,7 @@ private fun App(
                 }
             }
             when {
+                expandedPlayer && event.key == Key.Escape -> { expandedPlayer = false; true }
                 event.isAltPressed && event.key == Key.DirectionLeft -> traverse(history, forward)
                 event.isAltPressed && event.key == Key.DirectionRight -> traverse(forward, history)
                 event.isCtrlPressed && event.key == Key.Four -> { onPartyMode(true); true }
@@ -4739,7 +4748,8 @@ private fun App(
                                         }, onDownloadAudio = { downloads?.download(it.asDesktopSong()) },
                                         sidebar = tubeSidebar, pendingSearch = pendingTubeSearch, onSearchConsumed = { pendingTubeSearch = null },
                                         onQueryCleared = { tubeSearch.text = "" },
-                                        isFullScreen = tubeFullscreen, onFullScreenChange = onTubeFullscreen)
+                                        isFullScreen = tubeFullscreen, onFullScreenChange = onTubeFullscreen,
+                                        onMiniPlayer = onToggleMiniPlayer)
                                     2 -> LibraryScreen(player, favs, open)
                                     else -> key(account.version) { DesktopExploreScreen(player, open) }
                                 }
@@ -4768,6 +4778,7 @@ private fun App(
                 artwork = artwork,
                 panel = panel,
                 onPanel = { panel = if (panel == it) 0 else it },
+                onExpand = { expandedPlayer = true },
                 onOpenKaraoke = { karaokeMode = true },
                 onOpenRoute = { r -> navigate(section, listOf(r)) }
             ) { src ->
@@ -4776,6 +4787,28 @@ private fun App(
                     src.section != null -> navigate(src.section)
                 }
             }
+        }
+        val reducedMotion = DesktopLayoutPreferences.reduceMotion
+        AnimatedVisibility(
+            visible = expandedPlayer && !tubeWatchVisible && player.current != null,
+            enter = if (reducedMotion) fadeIn(tween(0)) else slideInVertically(tween(260)) { it / 5 } + fadeIn(tween(220)),
+            exit = if (reducedMotion) fadeOut(tween(0)) else slideOutVertically(tween(220)) { it / 5 } + fadeOut(tween(180))
+        ) {
+            DesktopExpandedPlayer(
+                player = player,
+                favs = favs,
+                artwork = artwork,
+                initialSideTab = if (panel == 1) ExpandedPlayerSideTab.QUEUE else ExpandedPlayerSideTab.LYRICS,
+                onCollapse = { expandedPlayer = false },
+                onOpenKaraoke = { karaokeMode = true },
+                onOpenRoute = { r -> navigate(section, listOf(r)) },
+                onSourceClick = { src ->
+                    when {
+                        src.route != null -> navigate(src.section ?: section, listOf(src.route))
+                        src.section != null -> navigate(src.section)
+                    }
+                }
+            )
         }
         if (showWelcomeCover) {
             val welcomeFocus = remember { FocusRequester() }
@@ -5481,7 +5514,7 @@ private fun MyPlaylistScreen(route: Route.MyPlaylist, player: PlayerController, 
 // ───────────────────────────── Cola de reproducción avanzada (Lote C) ─────────────────────────────
 
 @Composable
-private fun QueuePanel(
+internal fun QueuePanel(
     player: PlayerController,
     modifier: Modifier,
     showHeader: Boolean = true,
@@ -5618,7 +5651,7 @@ private fun QueuePanel(
 }
 
 @Composable
-private fun LyricsPanel(
+internal fun LyricsPanel(
     player: PlayerController,
     modifier: Modifier,
     showHeader: Boolean = true,
@@ -8157,6 +8190,7 @@ private fun PlayerBar(
     artwork: PlaybackArtwork,
     panel: Int,
     onPanel: (Int) -> Unit,
+    onExpand: () -> Unit = {},
     onOpenKaraoke: () -> Unit = {},
     onOpenRoute: (Route) -> Unit,
     onSourceClick: (PlaySource) -> Unit
@@ -8211,11 +8245,21 @@ private fun PlayerBar(
         val route = song.podcastBrowseId?.let { Route.Podcast(it, song.artist, "", song.thumbnail) }
             ?: song.artist.takeIf(String::isNotBlank)?.let { Route.Artist(it) }
         Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            PlaybackCover(artwork, Modifier.size(if (compact) 36.dp else 46.dp)
-                .clickable(enabled = route != null) { route?.let(onOpenRoute) })
+            PlaybackCover(
+                artwork,
+                Modifier
+                    .size(if (compact) 36.dp else 46.dp)
+                    .clickable(onClickLabel = "Expandir reproductor", onClick = onExpand)
+            )
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                Text(song.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    song.title,
+                    Modifier.clickable(onClickLabel = "Expandir reproductor", onClick = onExpand),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
                 Text(player.message ?: song.artist,
                     Modifier.clickable(enabled = route != null && player.message == null) { route?.let(onOpenRoute) },
                     color = if (player.message != null) MaterialTheme.colorScheme.error else Muted,
@@ -8226,6 +8270,7 @@ private fun PlayerBar(
                     compact = true
                 )
             }
+            PlayerIcon(Icons.Filled.KeyboardArrowUp, "Expandir reproductor", false, onExpand)
         }
     }
 

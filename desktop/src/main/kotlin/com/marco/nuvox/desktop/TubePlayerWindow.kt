@@ -1,5 +1,9 @@
 package com.marco.nuvox.desktop
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -14,20 +18,30 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.awt.ComposeDialog
 import androidx.compose.ui.awt.SwingPanel
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.marco.nuvox.data.SponsorSegment
 import com.marco.nuvox.data.SubtitlePlaybackTrack
 import com.marco.nuvox.data.VideoPlaybackCandidate
@@ -37,6 +51,7 @@ import kotlinx.coroutines.*
 import java.awt.BorderLayout
 import java.awt.Canvas as AwtCanvas
 import java.awt.Color
+import java.awt.Dialog
 import java.awt.KeyEventDispatcher
 import java.awt.KeyboardFocusManager
 import java.io.File
@@ -45,6 +60,11 @@ import java.awt.event.ComponentAdapter
 import java.awt.event.ComponentEvent
 import java.awt.event.HierarchyBoundsAdapter
 import java.awt.event.KeyEvent
+import java.awt.event.MouseAdapter
+import java.awt.event.MouseEvent
+import java.awt.event.MouseMotionAdapter
+import java.awt.event.WindowAdapter
+import java.awt.event.WindowEvent
 import javax.swing.JComponent
 import javax.swing.JPanel
 import java.awt.EventQueue
@@ -54,6 +74,7 @@ import com.sun.jna.Native
 import kotlin.math.roundToInt
 
 private const val MAX_LIVE_RECONNECT_ATTEMPTS = 3
+private const val TUBE_CONTROLS_AUTO_HIDE_MS = 3_000L
 
 private data class PreparedTubeMedia(
     val candidates: List<VideoPlaybackCandidate>,
@@ -82,6 +103,28 @@ internal class TubePlayback {
             (phase == TubeLoadPhase.READY && !paused && buffering && !hasStarted)
     val playing: Boolean get() = phase == TubeLoadPhase.READY && !paused && !loading
     var toggle: (() -> Unit)? = null
+    var seek: ((Long) -> Unit)? = null
+}
+
+internal fun fallbackTubeHeights(requestedHeight: Int): List<Int> {
+    val effective = requestedHeight.takeIf { it > 0 } ?: 1080
+    return listOf(720, 480, 360).filter { it < effective }.ifEmpty { listOf(480, 360).filter { it != effective } }
+}
+
+internal fun friendlyTubePlaybackError(raw: String?): String {
+    val clean = raw?.trim().orEmpty()
+    val lower = clean.lowercase()
+    return when {
+        clean.isBlank() || lower.contains("libmpv") || lower.contains("loading failed") ->
+            "No pudimos cargar el stream de video en este momento. Probá reintentar o cambiar la calidad."
+        lower.contains("superficie de video") ->
+            "No se pudo inicializar el reproductor de video."
+        lower.contains("no tiene una pista de video") ->
+            clean
+        lower.contains("no pudo iniciarse") ->
+            "El formato seleccionado no pudo iniciarse. Probá reintentar con otra calidad."
+        else -> clean
+    }
 }
 
 internal fun isTubeLivePlayback(
@@ -89,6 +132,39 @@ internal fun isTubeLivePlayback(
     explicitLive: Boolean = false,
     streamLive: Boolean = false
 ): Boolean = explicitLive || streamLive || video.isLiveStream
+
+internal fun parseTubeDurationTextMs(durationText: String): Long {
+    val clean = durationText.trim()
+    if (clean.isBlank()) return 0L
+    val parts = clean.split(":")
+    if (parts.size !in 2..3) return 0L
+    val values = parts.map { it.toLongOrNull() ?: return 0L }
+    if (values.any { it < 0L }) return 0L
+    val totalSeconds = if (values.size == 3) {
+        if (values[1] >= 60L || values[2] >= 60L) return 0L
+        values[0] * 3_600L + values[1] * 60L + values[2]
+    } else {
+        if (values[1] >= 60L) return 0L
+        values[0] * 60L + values[1]
+    }
+    return totalSeconds * 1_000L
+}
+
+internal fun tubeMetadataDurationMs(video: TubeVideo): Long {
+    if (video.isLiveStream) return 0L
+    if (video.durationSeconds > 0) return video.durationSeconds * 1_000L
+    return parseTubeDurationTextMs(video.durationText)
+}
+
+internal fun effectiveTubeDurationMs(
+    reportedDurationMs: Long,
+    metadataDurationMs: Long,
+    isLive: Boolean
+): Long = when {
+    isLive -> 0L
+    reportedDurationMs > 0L -> reportedDurationMs
+    else -> metadataDurationMs.coerceAtLeast(0L)
+}
 
 internal fun shouldSeekTubePlayback(
     ready: Boolean,
@@ -240,6 +316,7 @@ internal fun TubePlaybackView(
     theaterMode: Boolean = false,
     onToggleTheater: (() -> Unit)? = null,
     onAutoNextChange: ((Boolean) -> Unit)? = null,
+    onMiniPlayer: (() -> Unit)? = null,
     showMetadata: Boolean = true,
     stageHeight: Dp? = null,
     actions: @Composable RowScope.() -> Unit = {}
@@ -253,6 +330,8 @@ internal fun TubePlaybackView(
     val currentAutoNext by rememberUpdatedState(autoNext)
     val currentToggleTheater by rememberUpdatedState(onToggleTheater)
     val currentFullScreen by rememberUpdatedState(isFullScreen)
+    val currentTheaterMode by rememberUpdatedState(theaterMode)
+    val currentIsLiveVideo by rememberUpdatedState(isLiveVideo)
     val fullScreenChanged by rememberUpdatedState(onFullScreen)
     var player by remember { mutableStateOf<MpvPlayer?>(null) }
     val ready by remember(playback) { derivedStateOf { playback.phase == TubeLoadPhase.READY } }
@@ -261,19 +340,24 @@ internal fun TubePlaybackView(
     var retry by remember { mutableIntStateOf(0) }
     var attachedWindowId by remember { mutableStateOf<Long?>(null) }
     var windowId by remember { mutableStateOf<Long?>(null) }
-    val duration = playback.duration
+    val metadataDurationMs = remember(video.id, video.durationSeconds, video.durationText, video.isLive) {
+        tubeMetadataDurationMs(video)
+    }
     val isLive = isTubeLivePlayback(video, explicitLive = isLiveVideo, streamLive = playback.isLive)
+    val duration = effectiveTubeDurationMs(playback.duration, metadataDurationMs, isLive)
     var message by remember { mutableStateOf("Cargando video…") }
     var selector by remember { mutableStateOf<String?>(null) }
     var tooltip by remember { mutableStateOf("") }
     val showTooltip: (String) -> Unit = { tooltip = it }
     var subtitles by remember { mutableStateOf(emptyList<SubtitlePlaybackTrack>()) }
     var loadedSegments by remember(video.id) { mutableStateOf(emptyList<SponsorSegment>()) }
-    LaunchedEffect(video.id, isLiveVideo) {
+    LaunchedEffect(video.id, isLiveVideo, metadataDurationMs) {
         if (video.isLiveStream || isLiveVideo) {
             playback.isLive = true
             playback.position = 0L
             playback.duration = 0L
+        } else if (playback.duration <= 0L && metadataDurationMs > 0L) {
+            playback.duration = metadataDurationMs
         }
     }
     LaunchedEffect(video.id, segments == null, isLive) {
@@ -289,9 +373,26 @@ internal fun TubePlaybackView(
     }
 
     fun seek(position: Long) {
-        if (!shouldSeekTubePlayback(ready = ready, isLive = isLive, durationMs = duration)) return
+        val liveNow = isTubeLivePlayback(video, explicitLive = isLiveVideo, streamLive = playback.isLive)
+        if (liveNow) return
+        val effectiveDuration = effectiveTubeDurationMs(playback.duration, metadataDurationMs, liveNow)
+        val target = if (effectiveDuration > 0L) {
+            position.coerceIn(0L, effectiveDuration)
+        } else {
+            position.coerceAtLeast(0L)
+        }
+        if (ended) {
+            playback.position = target
+            playback.paused = false
+            retry++
+            return
+        }
+        if (playback.phase == TubeLoadPhase.LOADING) {
+            playback.position = target
+            return
+        }
+        if (!shouldSeekTubePlayback(ready = ready, isLive = liveNow, durationMs = effectiveDuration)) return
         val engine = player ?: return
-        val target = position.coerceIn(0L, duration.coerceAtLeast(0L))
         scope.launch {
             if (withContext(mpvDispatcher) { engine.seek(target) }) playback.position = target
         }
@@ -348,10 +449,16 @@ internal fun TubePlaybackView(
     }
 
     val currentToggle by rememberUpdatedState(::togglePlay)
+    val currentSeek by rememberUpdatedState(::seek)
     DisposableEffect(playback) {
         val toggle = { currentToggle() }
+        val seekHandler: (Long) -> Unit = { pos -> currentSeek(pos) }
         playback.toggle = toggle
-        onDispose { if (playback.toggle === toggle) playback.toggle = null }
+        playback.seek = seekHandler
+        onDispose {
+            if (playback.toggle === toggle) playback.toggle = null
+            if (playback.seek === seekHandler) playback.seek = null
+        }
     }
     var surfaceDisposed by remember { mutableStateOf(false) }
     var surfaceSyncQueued by remember { mutableStateOf(false) }
@@ -489,7 +596,8 @@ internal fun TubePlaybackView(
                 playback.duration = 0L
             }
             subtitles = media.subtitles
-            val candidates = media.candidates
+            val initialMaxHeight = quality.takeIf { it != 0 } ?: 1080
+            val candidates = media.candidates.toMutableList()
             if (candidates.isEmpty()) error("Este episodio o video no tiene una pista de video reproducible.")
             val volume = playback.volume
             val speed = if (playback.isLive) 1f else playback.speed
@@ -499,7 +607,14 @@ internal fun TubePlaybackView(
                 engine.setSpeed(speed)
                 engine.setMute(muted)
             }
-            for ((index, candidate) in candidates.withIndex()) {
+            val triedUrls = HashSet<String>()
+            val fallbackHeights = if (isLocalMedia) ArrayDeque() else ArrayDeque(fallbackTubeHeights(initialMaxHeight))
+            var candidateIndex = 0
+            while (candidateIndex < candidates.size) {
+                val candidate = candidates[candidateIndex]
+                candidateIndex++
+                val candidateKey = "${candidate.url}|${candidate.audioUrl.orEmpty()}"
+                if (!triedUrls.add(candidateKey)) continue
                 try {
                     val candidateLive = media.isLive || playback.isLive || video.isLiveStream ||
                         isLiveVideo || candidate.isLive || (!isLocalMedia && YTMusicApi.isLiveStreamUrl(candidate.url))
@@ -616,7 +731,11 @@ internal fun TubePlaybackView(
                         } else {
                             val time = status.positionMs
                             playback.position = time
-                            playback.duration = status.durationMs
+                            if (status.durationMs > 0L) {
+                                playback.duration = status.durationMs
+                            } else if (playback.duration <= 0L && metadataDurationMs > 0L) {
+                                playback.duration = metadataDurationMs
+                            }
                         }
                         if (!status.paused && !status.buffering && (runtimeLive || status.positionMs > 0) && !playback.recorded) {
                             playback.recorded = true
@@ -627,11 +746,28 @@ internal fun TubePlaybackView(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    if (index == candidates.lastIndex) throw e
+                    com.marco.nuvox.util.PlatformLog.w("TubeDesktop", "Falló la pista de ${candidate.height}p", e)
+                    if (candidateIndex >= candidates.size && fallbackHeights.isNotEmpty()) {
+                        val fallbackHeight = fallbackHeights.removeFirst()
+                        playback.phase = TubeLoadPhase.LOADING
+                        message = "Probando otro formato (${fallbackHeight}p)…"
+                        playback.appliedHeight = 0
+                        val extra = runCatching {
+                            withContext(Dispatchers.IO) {
+                                val fresh = YTMusicApi.getVideoSources(video.id, fallbackHeight)
+                                preferredVideoCandidates(fresh?.candidates.orEmpty(), fallbackHeight)
+                            }
+                        }.getOrDefault(emptyList())
+                        val freshUnseen = extra.filter { "${it.url}|${it.audioUrl.orEmpty()}" !in triedUrls }
+                        if (freshUnseen.isNotEmpty()) {
+                            candidates.addAll(freshUnseen)
+                            continue
+                        }
+                    }
+                    if (candidateIndex >= candidates.size) throw e
                     playback.phase = TubeLoadPhase.LOADING
                     message = "Probando otra pista de video…"
                     playback.appliedHeight = 0
-                    com.marco.nuvox.util.PlatformLog.w("TubeDesktop", "Falló la pista de ${candidate.height}p", e)
                 }
             }
         } catch (e: CancellationException) {
@@ -640,13 +776,581 @@ internal fun TubePlaybackView(
             val engine = player
             withContext(mpvDispatcher) { engine?.stop() }
             playback.phase = TubeLoadPhase.FAILED
-            message = e.message ?: "Error de reproducción."
+            message = friendlyTubePlaybackError(e.message)
             com.marco.nuvox.util.PlatformLog.w("TubeDesktop", "Falló la reproducción", e)
         }
     }
 
     val swingDensity = LocalDesktopWindowDensity.current ?: LocalDensity.current
+    val compositionContext = currentCompositionLocalContext
     var lastStageRootBounds by remember { mutableStateOf<IntRect?>(null) }
+    var pointerActivityTick by remember { mutableIntStateOf(0) }
+    var pointerOverVideo by remember { mutableStateOf(false) }
+    var controlsHovered by remember { mutableStateOf(false) }
+    var scrubbing by remember(video.id) { mutableStateOf<Float?>(null) }
+    var ownerIconified by remember { mutableStateOf(false) }
+    var controlsVisible by remember { mutableStateOf(true) }
+
+    val showLiveIndicator = isLive ||
+        (ready && duration <= 0L && !video.isDownloaded && !video.id.startsWith("local:"))
+    val canSeek = shouldSeekTubePlayback(ready = ready, isLive = showLiveIndicator, durationMs = duration)
+    val keepControlsOpen = !ready || playback.paused || ended || selector != null || scrubbing != null || controlsHovered
+    LaunchedEffect(pointerActivityTick, keepControlsOpen, pointerOverVideo) {
+        controlsVisible = true
+        if (!keepControlsOpen) {
+            delay(if (pointerOverVideo) TUBE_CONTROLS_AUTO_HIDE_MS else 550L)
+            controlsVisible = false
+        }
+    }
+
+    val currentToggleFull by rememberUpdatedState(::toggleFull)
+    DisposableEffect(canvas) {
+        val motion = object : MouseMotionAdapter() {
+            override fun mouseMoved(e: MouseEvent?) {
+                pointerOverVideo = true
+                pointerActivityTick++
+            }
+        }
+        val mouse = object : MouseAdapter() {
+            override fun mouseEntered(e: MouseEvent?) {
+                pointerOverVideo = true
+                pointerActivityTick++
+            }
+
+            override fun mouseExited(e: MouseEvent?) {
+                pointerOverVideo = false
+            }
+
+            override fun mouseClicked(e: MouseEvent?) {
+                if (e == null || e.button != MouseEvent.BUTTON1) return
+                pointerActivityTick++
+                if (e.clickCount >= 2) currentToggleFull() else currentToggle()
+            }
+        }
+        canvas.addMouseMotionListener(motion)
+        canvas.addMouseListener(mouse)
+        onDispose {
+            canvas.removeMouseMotionListener(motion)
+            canvas.removeMouseListener(mouse)
+        }
+    }
+
+    val overlayDialog = remember(owner) {
+        runCatching {
+            ComposeDialog(owner, Dialog.ModalityType.MODELESS).apply {
+                isUndecorated = true
+                isTransparent = true
+                isResizable = false
+                focusableWindowState = false
+                background = Color(0, 0, 0, 0)
+            }
+        }.getOrNull()
+    }
+    SideEffect {
+        overlayDialog?.compositionLocalContext = compositionContext
+    }
+
+    val shouldShowOverlay = !failed && controlsVisible && !ownerIconified
+    val overlayHeightDp = when {
+        selector != null -> 148.dp
+        else -> 112.dp
+    }
+    val overlayHeightPx = with(swingDensity) { overlayHeightDp.roundToPx() }
+    val currentShowOverlay by rememberUpdatedState(shouldShowOverlay)
+    val currentOverlayHeightPx by rememberUpdatedState(overlayHeightPx)
+
+    val syncOverlayBounds = remember(owner, panel, overlayDialog) {
+        {
+            val dialog = overlayDialog
+            if (dialog != null) {
+                val task = Runnable {
+                    val canDisplay = currentShowOverlay && owner.isShowing && panel.isShowing &&
+                        panel.width > 120 && panel.height > 48
+                    if (!canDisplay) {
+                        if (dialog.isVisible) dialog.isVisible = false
+                    } else {
+                        val panelLoc = runCatching { panel.locationOnScreen }.getOrNull()
+                        val ownerLoc = runCatching { owner.locationOnScreen }.getOrNull()
+                        if (panelLoc == null || ownerLoc == null) {
+                            if (dialog.isVisible) dialog.isVisible = false
+                        } else {
+                            val targetH = currentOverlayHeightPx.coerceAtMost(panel.height)
+                            val desiredX = panelLoc.x
+                            val desiredY = panelLoc.y + panel.height - targetH
+                            val desiredW = panel.width
+                            val clippedLeft = maxOf(desiredX, ownerLoc.x)
+                            val clippedTop = maxOf(desiredY, ownerLoc.y)
+                            val clippedRight = minOf(desiredX + desiredW, ownerLoc.x + owner.width)
+                            val clippedBottom = minOf(desiredY + targetH, ownerLoc.y + owner.height)
+                            val visibleW = clippedRight - clippedLeft
+                            val visibleH = clippedBottom - clippedTop
+                            if (visibleW < 120 || visibleH < 44) {
+                                if (dialog.isVisible) dialog.isVisible = false
+                            } else {
+                                if (dialog.x != clippedLeft || dialog.y != clippedTop ||
+                                    dialog.width != visibleW || dialog.height != visibleH
+                                ) {
+                                    dialog.setBounds(clippedLeft, clippedTop, visibleW, visibleH)
+                                }
+                                if (!dialog.isVisible) {
+                                    dialog.isVisible = true
+                                }
+                            }
+                        }
+                    }
+                }
+                if (EventQueue.isDispatchThread()) task.run() else EventQueue.invokeLater(task)
+            }
+        }
+    }
+
+    DisposableEffect(owner, overlayDialog) {
+        val windowListener = object : WindowAdapter() {
+            override fun windowIconified(e: WindowEvent?) {
+                ownerIconified = true
+                syncOverlayBounds()
+            }
+
+            override fun windowDeiconified(e: WindowEvent?) {
+                ownerIconified = false
+                syncOverlayBounds()
+            }
+        }
+        val moveListener = object : ComponentAdapter() {
+            override fun componentMoved(e: ComponentEvent?) = syncOverlayBounds()
+            override fun componentResized(e: ComponentEvent?) = syncOverlayBounds()
+            override fun componentHidden(e: ComponentEvent?) = syncOverlayBounds()
+            override fun componentShown(e: ComponentEvent?) = syncOverlayBounds()
+        }
+        owner.addWindowListener(windowListener)
+        owner.addComponentListener(moveListener)
+        onDispose {
+            owner.removeWindowListener(windowListener)
+            owner.removeComponentListener(moveListener)
+            overlayDialog?.let { dlg ->
+                EventQueue.invokeLater {
+                    dlg.isVisible = false
+                    dlg.dispose()
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(shouldShowOverlay, overlayHeightPx, isFullScreen, theaterMode, lastStageRootBounds) {
+        syncOverlayBounds()
+        if (shouldShowOverlay) {
+            delay(40)
+            syncOverlayBounds()
+        }
+    }
+
+    val currentOnMiniPlayer by rememberUpdatedState(onMiniPlayer)
+    val currentOnAutoNextChange by rememberUpdatedState(onAutoNextChange)
+    val currentPrevious by rememberUpdatedState(previous)
+    val currentToggleMute by rememberUpdatedState(::toggleMute)
+
+    DisposableEffect(overlayDialog) {
+        overlayDialog?.setContent {
+            val accent = MaterialTheme.colorScheme.primary
+            val overlayMarkerColor = if (DesktopSponsorBlock.enabled) {
+                MaterialTheme.colorScheme.tertiary
+            } else {
+                MaterialTheme.colorScheme.outline
+            }
+            val overlayIsLive = isTubeLivePlayback(
+                video,
+                explicitLive = currentIsLiveVideo,
+                streamLive = playback.isLive
+            )
+            val overlayDurationMs = effectiveTubeDurationMs(
+                reportedDurationMs = playback.duration,
+                metadataDurationMs = metadataDurationMs,
+                isLive = overlayIsLive
+            )
+            val overlayShowLiveIndicator = overlayIsLive ||
+                (ready && overlayDurationMs <= 0L && !video.isDownloaded && !video.id.startsWith("local:"))
+            val overlayCanSeek = shouldSeekTubePlayback(
+                ready = ready,
+                isLive = overlayShowLiveIndicator,
+                durationMs = overlayDurationMs
+            )
+            val overlayProgress = tubeDisplayedProgress(
+                overlayCanSeek,
+                scrubbing,
+                playback.position,
+                overlayDurationMs
+            )
+            val overlayDisplayedPositionMs = if (overlayShowLiveIndicator) {
+                0L
+            } else {
+                scrubbing?.takeIf { overlayCanSeek }?.let { (it * overlayDurationMs).toLong() }
+                    ?: playback.position.coerceAtLeast(0L)
+            }
+            val playing = ready && !playback.paused
+            val fullScreenNow = currentFullScreen
+            val theaterNow = currentTheaterMode
+            val autoNextNow = currentAutoNext
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(androidx.compose.ui.graphics.Color.Transparent)
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                when (ev.type) {
+                                    PointerEventType.Enter, PointerEventType.Move, PointerEventType.Press -> {
+                                        controlsHovered = true
+                                        pointerActivityTick++
+                                    }
+                                    PointerEventType.Exit -> {
+                                        controlsHovered = false
+                                    }
+                                    else -> Unit
+                                }
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.BottomCenter
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(
+                            if (fullScreenNow) RoundedCornerShape(0.dp)
+                            else RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp)
+                        )
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    androidx.compose.ui.graphics.Color.Transparent,
+                                    androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.62f),
+                                    androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.88f)
+                                )
+                            )
+                        )
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    // Tooltip flotante y avisos sutiles dentro del viewport
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        if (message.isNotBlank() && !failed) {
+                            Surface(
+                                shape = CircleShape,
+                                color = androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.62f)
+                            ) {
+                                Text(
+                                    message,
+                                    color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.90f),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                                )
+                            }
+                        } else {
+                            Spacer(Modifier.width(1.dp))
+                        }
+                        AnimatedVisibility(
+                            visible = tooltip.isNotBlank(),
+                            enter = fadeIn(tween(120)),
+                            exit = fadeOut(tween(120))
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.78f),
+                                border = BorderStroke(1.dp, androidx.compose.ui.graphics.Color.White.copy(alpha = 0.14f))
+                            ) {
+                                Text(
+                                    tooltip,
+                                    color = androidx.compose.ui.graphics.Color.White,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // Selectores inline de calidad / velocidad / subtítulos
+                    when (selector) {
+                        "quality" -> Row(
+                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (playback.appliedHeight > 0) {
+                                Text(
+                                    "Actual: ${playback.appliedHeight}p",
+                                    color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.70f),
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                            TubeOverlayChoices(
+                                options = DesktopPreferences.videoHeights,
+                                selected = playback.quality,
+                                label = { if (it == 0) "Auto" else "${it}p" }
+                            ) {
+                                playback.quality = it
+                                selector = null
+                            }
+                        }
+                        "speed" -> TubeOverlayChoices(
+                            options = listOf(.5f, .75f, 1f, 1.25f, 1.5f, 1.75f, 2f),
+                            selected = playback.speed,
+                            label = { "${it}×" }
+                        ) {
+                            playback.speed = it
+                            controlPlayer { setSpeed(it) }
+                            selector = null
+                        }
+                        "subtitles" -> Row(
+                            Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            TubeOverlayPill("Desactivar", selected = false) {
+                                controlPlayer { disableSubtitles() }
+                                selector = null
+                            }
+                            subtitles.forEach { track ->
+                                TubeOverlayPill(track.label, selected = false) {
+                                    controlPlayer { addSubtitles(track.url) }
+                                    selector = null
+                                }
+                            }
+                        }
+                    }
+
+                    // Barra de progreso fina y precisa
+                    if (!overlayShowLiveIndicator) {
+                        SlimSlider(
+                            value = overlayProgress,
+                            onValueChange = {
+                                scrubbing = it
+                                pointerActivityTick++
+                            },
+                            onValueChangeFinished = {
+                                if (overlayCanSeek) scrubbing?.let { currentSeek((it * overlayDurationMs).toLong()) }
+                                scrubbing = null
+                            },
+                            enabled = overlayCanSeek,
+                            trackHeight = 3.dp,
+                            thumbRadius = 5.5.dp,
+                            activeColor = accent,
+                            inactiveColor = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.28f),
+                            thumbColor = androidx.compose.ui.graphics.Color.White,
+                            showThumbAlways = false,
+                            trackOverlay = { startX, endX, centerY, trackStroke ->
+                                val usable = (endX - startX).coerceAtLeast(0f)
+                                if (overlayDurationMs > 0 && usable > 0f && activeSegments.isNotEmpty()) {
+                                    activeSegments.forEach { segment ->
+                                        val s = startX + (segment.startMs.toFloat() / overlayDurationMs).coerceIn(0f, 1f) * usable
+                                        val e = startX + (segment.endMs.toFloat() / overlayDurationMs).coerceIn(0f, 1f) * usable
+                                        if (e > s) {
+                                            drawRect(
+                                                color = overlayMarkerColor,
+                                                topLeft = Offset(s, centerY - trackStroke / 2f),
+                                                size = Size((e - s).coerceAtLeast(1.dp.toPx()), trackStroke)
+                                            )
+                                        }
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Posición de reproducción" }
+                        )
+                    }
+
+                    // Acciones limpias y alineadas
+                    val leftOverlayControls: @Composable () -> Unit = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            currentPrevious?.let { prev ->
+                                TubeOverlayIcon(Icons.Filled.SkipPrevious, "Anterior", showTooltip, onClick = prev)
+                            }
+                            TubeOverlayIcon(
+                                icon = if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                label = if (playing) "Pausar (Espacio)" else "Reproducir (Espacio)",
+                                tooltip = showTooltip,
+                                enabled = ready || ended,
+                                onClick = { currentToggle() }
+                            )
+                            if (!overlayShowLiveIndicator) {
+                                TubeOverlayIcon(
+                                    icon = Icons.Filled.Replay10,
+                                    label = "Retroceder 10 s",
+                                    tooltip = showTooltip,
+                                    enabled = overlayCanSeek,
+                                    onClick = { currentSeek(playback.position - 10_000L) }
+                                )
+                                TubeOverlayIcon(
+                                    icon = Icons.Filled.Forward10,
+                                    label = "Avanzar 10 s",
+                                    tooltip = showTooltip,
+                                    enabled = overlayCanSeek,
+                                    onClick = { currentSeek(playback.position + 10_000L) }
+                                )
+                            }
+                            currentNext?.let { nxt ->
+                                TubeOverlayIcon(Icons.Filled.SkipNext, "Siguiente", showTooltip, onClick = nxt)
+                            }
+                            TubeOverlayIcon(
+                                icon = if (playback.mute) Icons.AutoMirrored.Filled.VolumeOff
+                                else Icons.AutoMirrored.Filled.VolumeUp,
+                                label = if (playback.mute) "Activar sonido (M)" else "Silenciar (M)",
+                                tooltip = showTooltip,
+                                onClick = { currentToggleMute() }
+                            )
+                            SlimSlider(
+                                value = playback.volume,
+                                onValueChange = { volume ->
+                                    playback.volume = volume
+                                    controlPlayer { setVolume(volume) }
+                                    pointerActivityTick++
+                                },
+                                valueRange = 0f..100f,
+                                trackHeight = 3.dp,
+                                thumbRadius = 4.5.dp,
+                                scrollStep = 5f,
+                                activeColor = androidx.compose.ui.graphics.Color.White,
+                                inactiveColor = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.28f),
+                                thumbColor = androidx.compose.ui.graphics.Color.White,
+                                modifier = Modifier.width(72.dp).semantics { contentDescription = "Volumen" }
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            if (overlayShowLiveIndicator) {
+                                TubeLiveBadge(active = ready && !playback.paused && !failed && !ended)
+                            } else {
+                                Text(
+                                    "${tubeTime(overlayDisplayedPositionMs)} / ${tubeTime(overlayDurationMs)}",
+                                    color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.90f),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+
+                    val rightOverlayControls: @Composable () -> Unit = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            if (!video.isDownloaded || video.downloadedAudioOnly == true) {
+                                val applied = playback.appliedHeight.takeIf { it > 0 }?.let { "${it}p" }
+                                val requested = playback.quality.takeIf { it > 0 }?.let { "${it}p" } ?: "Auto"
+                                TubeOverlayPill(
+                                    text = applied ?: requested,
+                                    selected = selector == "quality",
+                                    tooltipLabel = "Calidad de video",
+                                    onTooltip = showTooltip
+                                ) {
+                                    selector = if (selector == "quality") null else "quality"
+                                }
+                            }
+                            if (!overlayShowLiveIndicator) {
+                                TubeOverlayPill(
+                                    text = "${playback.speed}×",
+                                    selected = selector == "speed" || playback.speed != 1f,
+                                    tooltipLabel = "Velocidad · ${playback.speed}×",
+                                    onTooltip = showTooltip
+                                ) {
+                                    selector = if (selector == "speed") null else "speed"
+                                }
+                            }
+                            if (subtitles.isNotEmpty()) {
+                                TubeOverlayIcon(
+                                    Icons.Filled.ClosedCaption,
+                                    "Subtítulos",
+                                    showTooltip,
+                                    enabled = ready,
+                                    selected = selector == "subtitles",
+                                    onClick = { selector = if (selector == "subtitles") null else "subtitles" }
+                                )
+                            }
+                            currentOnAutoNextChange?.let { onAuto ->
+                                TubeOverlayIcon(
+                                    Icons.Filled.Autorenew,
+                                    if (autoNextNow) "Desactivar reproducción automática" else "Activar reproducción automática",
+                                    showTooltip,
+                                    selected = autoNextNow,
+                                    onClick = { onAuto(!autoNextNow) }
+                                )
+                            }
+                            if (!video.id.startsWith("local:") && !overlayShowLiveIndicator) {
+                                TubeOverlayIcon(
+                                    Icons.Filled.Shield,
+                                    if (DesktopSponsorBlock.enabled) "Desactivar SponsorBlock" else "Activar SponsorBlock",
+                                    showTooltip,
+                                    selected = DesktopSponsorBlock.enabled,
+                                    onClick = {
+                                        try {
+                                            DesktopSponsorBlock.updateEnabled(!DesktopSponsorBlock.enabled)
+                                        } catch (_: java.io.IOException) {
+                                            message = "No se pudo guardar el ajuste de SponsorBlock."
+                                        }
+                                    }
+                                )
+                            }
+                            currentOnMiniPlayer?.let { openMini ->
+                                TubeOverlayIcon(
+                                    Icons.Filled.PictureInPictureAlt,
+                                    "Mini-reproductor flotante",
+                                    showTooltip,
+                                    onClick = openMini
+                                )
+                            }
+                            if (!fullScreenNow && !isShort && currentToggleTheater != null) {
+                                TubeOverlayIcon(
+                                    Icons.Filled.Crop169,
+                                    if (theaterNow) "Salir de Modo Teatro (T)" else "Modo Teatro (T)",
+                                    showTooltip,
+                                    selected = theaterNow,
+                                    onClick = { currentToggleTheater?.invoke() }
+                                )
+                            }
+                            TubeOverlayIcon(
+                                if (fullScreenNow) Icons.Filled.FullscreenExit else Icons.Filled.Fullscreen,
+                                if (fullScreenNow) "Salir de pantalla completa (F)" else "Pantalla completa (F)",
+                                showTooltip,
+                                onClick = { currentToggleFull() }
+                            )
+                        }
+                    }
+
+                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                        if (maxWidth >= 660.dp) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                leftOverlayControls()
+                                Spacer(Modifier.weight(1f))
+                                rightOverlayControls()
+                            }
+                        } else {
+                            Row(
+                                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                leftOverlayControls()
+                                Spacer(Modifier.width(8.dp))
+                                rightOverlayControls()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        onDispose {}
+    }
+
     val trackStageBoundsModifier = Modifier.onGloballyPositioned { coords ->
         if (!coords.isAttached) return@onGloballyPositioned
         val rect = coords.boundsInRoot()
@@ -659,21 +1363,45 @@ internal fun TubePlaybackView(
         if (lastStageRootBounds != intRect) {
             lastStageRootBounds = intRect
             requestVideoSurfaceSync()
+            syncOverlayBounds()
         }
     }
 
-    TubeVideoLayout(modifier, isFullScreen, stageHeight.takeUnless { isShort }, stage = { stageContainerModifier ->
+    val retryPlayback: (Int?) -> Unit = { forcedHeight ->
+        preparedMedia = null
+        playback.paused = false
+        if (forcedHeight != null) {
+            playback.quality = forcedHeight
+        }
+        playback.phase = TubeLoadPhase.LOADING
+        message = "Reintentando reproducción…"
+        retry++
+    }
+
+    Column(
+        modifier = modifier.then(
+            if (isFullScreen) Modifier.background(androidx.compose.ui.graphics.Color.Black) else Modifier
+        ),
+        verticalArrangement = Arrangement.spacedBy(if (!isFullScreen && showMetadata) 8.dp else 0.dp)
+    ) {
+        val stageSizeModifier = if (stageHeight != null && !isFullScreen && !isShort) {
+            Modifier.height(stageHeight).fillMaxWidth()
+        } else {
+            Modifier.weight(1f).fillMaxWidth()
+        }
         if (isShort) {
             val hasNav = previous != null || next != null
             BoxWithConstraints(
-                stageContainerModifier
+                stageSizeModifier
                     .then(
                         if (isFullScreen) Modifier
-                        else Modifier.border(
-                            1.dp,
-                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
-                            RoundedCornerShape(14.dp)
-                        )
+                        else Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .border(
+                                1.dp,
+                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+                                RoundedCornerShape(14.dp)
+                            )
                     )
                     .background(androidx.compose.ui.graphics.Color.Black),
                 contentAlignment = Alignment.Center
@@ -690,17 +1418,29 @@ internal fun TubePlaybackView(
                             .size(bounds.stageWidth, bounds.stageHeight)
                             .then(trackStageBoundsModifier)
                     ) {
-                        CompositionLocalProvider(LocalDensity provides swingDensity) {
-                            SwingPanel(
-                                factory = { panel },
-                                modifier = Modifier.fillMaxSize(),
-                                background = androidx.compose.ui.graphics.Color.Black,
-                                update = { host ->
-                                    applyDarkSwingHost(host)
-                                    canvas.background = Color.BLACK
-                                    requestVideoSurfaceSync()
-                                }
+                        if (failed) {
+                            TubePlaybackErrorOverlay(
+                                thumbnail = video.thumbnail,
+                                message = message,
+                                canLowerQuality = !video.isDownloaded && !video.id.startsWith("local:") &&
+                                    (playback.quality == 0 || playback.quality > 480),
+                                onRetry = { retryPlayback(null) },
+                                onRetryLowerQuality = { retryPlayback(480) }
                             )
+                        } else {
+                            CompositionLocalProvider(LocalDensity provides swingDensity) {
+                                SwingPanel(
+                                    factory = { panel },
+                                    modifier = Modifier.fillMaxSize(),
+                                    background = androidx.compose.ui.graphics.Color.Black,
+                                    update = { host ->
+                                        applyDarkSwingHost(host)
+                                        canvas.background = Color.BLACK
+                                        requestVideoSurfaceSync()
+                                        syncOverlayBounds()
+                                    }
+                                )
+                            }
                         }
                     }
                     if (bounds.showSideNav) {
@@ -731,220 +1471,245 @@ internal fun TubePlaybackView(
         } else {
             val stageShape = RoundedCornerShape(14.dp)
             Box(
-                stageContainerModifier
+                stageSizeModifier
                     .then(
                         if (isFullScreen) Modifier
-                        else Modifier.border(
-                            1.dp,
-                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
-                            stageShape
-                        )
+                        else Modifier
+                            .clip(stageShape)
+                            .border(
+                                1.dp,
+                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+                                stageShape
+                            )
                     )
+                    .background(androidx.compose.ui.graphics.Color.Black)
                     .then(trackStageBoundsModifier)
             ) {
-                CompositionLocalProvider(LocalDensity provides swingDensity) {
-                    SwingPanel(
-                        factory = { panel },
-                        modifier = Modifier.fillMaxSize(),
-                        background = androidx.compose.ui.graphics.Color.Black,
-                        update = { host ->
-                            applyDarkSwingHost(host)
-                            canvas.background = Color.BLACK
-                            requestVideoSurfaceSync()
-                        }
+                if (failed) {
+                    TubePlaybackErrorOverlay(
+                        thumbnail = video.thumbnail,
+                        message = message,
+                        canLowerQuality = !video.isDownloaded && !video.id.startsWith("local:") &&
+                            (playback.quality == 0 || playback.quality > 480),
+                        onRetry = { retryPlayback(null) },
+                        onRetryLowerQuality = { retryPlayback(480) }
                     )
+                } else {
+                    CompositionLocalProvider(LocalDensity provides swingDensity) {
+                        SwingPanel(
+                            factory = { panel },
+                            modifier = Modifier.fillMaxSize(),
+                            background = androidx.compose.ui.graphics.Color.Black,
+                            update = { host ->
+                                applyDarkSwingHost(host)
+                                canvas.background = Color.BLACK
+                                requestVideoSurfaceSync()
+                                syncOverlayBounds()
+                            }
+                        )
+                    }
                 }
             }
         }
-    }) {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            if (message.isNotBlank()) Text(message, style = MaterialTheme.typography.bodyMedium)
-            val markerColor = if (DesktopSponsorBlock.enabled) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.outline
-            val showLiveIndicator = isLive ||
-                (ready && duration <= 0L && !video.isDownloaded && !video.id.startsWith("local:"))
-            val canSeek = shouldSeekTubePlayback(ready = ready, isLive = showLiveIndicator, durationMs = duration)
-            var scrubbing by remember(video.id) { mutableStateOf<Float?>(null) }
-            val progress = tubeDisplayedProgress(canSeek, scrubbing, playback.position, duration)
-            val displayedPositionMs = if (canSeek) scrubbing?.let { (it * duration).toLong() } ?: playback.position else 0L
-            if (!showLiveIndicator) {
-                SlimSlider(
-                    value = progress,
-                    onValueChange = { scrubbing = it },
-                    onValueChangeFinished = {
-                        if (canSeek) scrubbing?.let { seek((it * duration).toLong()) }
-                        scrubbing = null
-                    },
-                    enabled = canSeek,
-                    trackHeight = 4.dp,
-                    thumbRadius = 6.dp,
-                    inactiveColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.20f),
-                    showThumbAlways = false,
-                    trackOverlay = { startX, endX, centerY, trackStroke ->
-                        val usable = (endX - startX).coerceAtLeast(0f)
-                        if (duration > 0 && usable > 0f && activeSegments.isNotEmpty()) {
-                            activeSegments.forEach { segment ->
-                                val s = startX + (segment.startMs.toFloat() / duration).coerceIn(0f, 1f) * usable
-                                val e = startX + (segment.endMs.toFloat() / duration).coerceIn(0f, 1f) * usable
-                                if (e > s) {
-                                    drawRect(
-                                        color = markerColor,
-                                        topLeft = Offset(s, centerY - trackStroke / 2f),
-                                        size = Size((e - s).coerceAtLeast(1.dp.toPx()), trackStroke)
-                                    )
-                                }
-                            }
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Posición de reproducción" }
-                )
-            }
-            val leftControls: @Composable () -> Unit = {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    if (previous != null) TubeIcon(Icons.Filled.SkipPrevious, "Anterior", showTooltip, onClick = previous)
-                    val playing = ready && !playback.paused
-                    TubeIcon(
-                        if (failed) Icons.Filled.Refresh else if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                        if (failed) "Reintentar" else if (playing) "Pausar (Espacio)" else "Reproducir (Espacio)",
-                        showTooltip, ready || failed || ended, ::togglePlay
-                    )
-                    if (next != null) TubeIcon(Icons.Filled.SkipNext, "Siguiente", showTooltip, onClick = next)
-                    TubeIcon(
-                        if (playback.mute) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
-                        if (playback.mute) "Activar sonido (M)" else "Silenciar (M)", showTooltip, onClick = ::toggleMute
-                    )
-                    SlimSlider(
-                        value = playback.volume,
-                        onValueChange = { volume ->
-                            playback.volume = volume
-                            controlPlayer { setVolume(volume) }
-                        },
-                        valueRange = 0f..100f,
-                        trackHeight = 3.dp,
-                        thumbRadius = 5.dp,
-                        scrollStep = 5f,
-                        inactiveColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.20f),
-                        modifier = Modifier.width(88.dp).semantics { contentDescription = "Volumen" }
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    if (showLiveIndicator) {
-                        TubeLiveBadge(active = ready && !playback.paused && !failed && !ended)
-                    } else {
-                        Text("${tubeTime(displayedPositionMs)} / ${tubeTime(duration)}", style = MaterialTheme.typography.labelMedium)
-                    }
-                }
-            }
-            val rightControls: @Composable () -> Unit = {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    if (!video.isDownloaded || video.downloadedAudioOnly == true) {
-                        val applied = playback.appliedHeight.takeIf { it > 0 }?.let { "${it}p" }
-                        val requested = playback.quality.takeIf { it > 0 }?.let { "${it}p" } ?: "Auto"
-                        TextButton({ selector = if (selector == "quality") null else "quality" }) {
-                            Icon(Icons.Filled.HighQuality, "Calidad", Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text(applied ?: requested)
-                        }
-                    }
-                    if (!showLiveIndicator) {
-                        TubeIcon(
-                            Icons.Filled.Speed, "Velocidad · ${playback.speed}×", showTooltip,
-                            onClick = { selector = if (selector == "speed") null else "speed" }
-                        )
-                    }
-                    if (subtitles.isNotEmpty()) TubeIcon(
-                        Icons.Filled.ClosedCaption, "Subtítulos", showTooltip, ready,
-                        onClick = { selector = if (selector == "subtitles") null else "subtitles" }
-                    )
-                    if (onAutoNextChange != null) {
-                        TubeIcon(
-                            Icons.Filled.Autorenew,
-                            if (autoNext) "Desactivar reproducción automática" else "Activar reproducción automática",
-                            showTooltip,
-                            selected = autoNext,
-                            onClick = { onAutoNextChange(!autoNext) }
-                        )
-                    }
-                    if (!video.id.startsWith("local:") && !showLiveIndicator) {
-                        TubeIcon(
-                            Icons.Filled.Shield,
-                            if (DesktopSponsorBlock.enabled) "Desactivar SponsorBlock" else "Activar SponsorBlock",
-                            showTooltip, selected = DesktopSponsorBlock.enabled,
-                            onClick = {
-                                try {
-                                    DesktopSponsorBlock.updateEnabled(!DesktopSponsorBlock.enabled)
-                                } catch (_: java.io.IOException) {
-                                    message = "No se pudo guardar el ajuste de SponsorBlock."
-                                }
-                            }
-                        )
-                    }
-                    if (!isFullScreen && !isShort && onToggleTheater != null) {
-                        TubeIcon(
-                            Icons.Filled.Crop169,
-                            if (theaterMode) "Salir de Modo Teatro (T)" else "Modo Teatro (T)",
-                            showTooltip,
-                            selected = theaterMode,
-                            onClick = onToggleTheater
-                        )
-                    }
-                    TubeIcon(
-                        if (isFullScreen) Icons.Filled.FullscreenExit else Icons.Filled.Fullscreen,
-                        if (isFullScreen) "Salir de pantalla completa (F)" else "Pantalla completa (F)", showTooltip, onClick = ::toggleFull
-                    )
-                }
-            }
-            BoxWithConstraints(Modifier.fillMaxWidth()) {
-                if (maxWidth >= 680.dp) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        leftControls()
-                        Spacer(Modifier.weight(1f))
-                        rightControls()
-                    }
-                } else {
-                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-                        leftControls()
-                        Spacer(Modifier.width(8.dp))
-                        rightControls()
-                    }
-                }
-            }
-            when (selector) {
-                "quality" -> Column {
-                    if (playback.appliedHeight > 0) {
-                        Text("Resolución actual · ${playback.appliedHeight}p", style = MaterialTheme.typography.labelSmall)
-                    }
-                    TubeChoices(DesktopPreferences.videoHeights, playback.quality,
-                        { if (it == 0) "Auto" else "${it}p" }) {
-                        playback.quality = it
-                        selector = null
-                    }
-                }
-                "speed" -> TubeChoices(listOf(.5f, .75f, 1f, 1.25f, 1.5f, 1.75f, 2f), playback.speed, { "${it}×" }) {
-                    playback.speed = it
-                    controlPlayer { setSpeed(it) }
-                    selector = null
-                }
-                "subtitles" -> Row(Modifier.horizontalScroll(rememberScrollState())) {
-                    TextButton({ controlPlayer { disableSubtitles() }; selector = null }) { Text("Desactivar") }
-                    subtitles.forEach { track ->
-                        TextButton({ controlPlayer { addSubtitles(track.url) }; selector = null }) { Text(track.label) }
-                    }
-                }
-            }
-            if (!isFullScreen && showMetadata) {
+
+        if (!isFullScreen && showMetadata) {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(video.title, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(video.metaLine, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
                     actions()
                 }
             }
-            if (tooltip.isNotBlank()) {
-                Text(tooltip, Modifier.height(18.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            } else {
-                Spacer(Modifier.height(18.dp))
+        }
+    }
+}
+
+@Composable
+private fun TubePlaybackErrorOverlay(
+    thumbnail: String,
+    message: String,
+    canLowerQuality: Boolean,
+    onRetry: () -> Unit,
+    onRetryLowerQuality: () -> Unit
+) {
+    val accent = MaterialTheme.colorScheme.primary
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(androidx.compose.ui.graphics.Color(0xFF0A0B10)),
+        contentAlignment = Alignment.Center
+    ) {
+        if (thumbnail.isNotBlank()) {
+            RemoteImage(
+                thumbnail,
+                Modifier.fillMaxSize().blur(26.dp),
+                contentScale = ContentScale.Crop
+            )
+        }
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        listOf(
+                            androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.62f),
+                            androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.76f)
+                        )
+                    )
+                )
+        )
+        Surface(
+            modifier = Modifier.padding(24.dp).widthIn(max = 420.dp),
+            shape = RoundedCornerShape(20.dp),
+            color = androidx.compose.ui.graphics.Color(0xCC12141C),
+            border = BorderStroke(1.dp, androidx.compose.ui.graphics.Color.White.copy(alpha = 0.14f))
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(CircleShape)
+                        .background(accent.copy(alpha = 0.18f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Filled.ErrorOutline,
+                        contentDescription = null,
+                        tint = accent,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+                Text(
+                    "No se pudo reproducir el video",
+                    color = androidx.compose.ui.graphics.Color.White,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center
+                )
+                Text(
+                    message.ifBlank { friendlyTubePlaybackError(null) },
+                    color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.78f),
+                    style = MaterialTheme.typography.bodySmall,
+                    textAlign = TextAlign.Center
+                )
+                Row(
+                    modifier = Modifier.padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = onRetry,
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)
+                    ) {
+                        Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Reintentar", fontWeight = FontWeight.SemiBold)
+                    }
+                    if (canLowerQuality) {
+                        OutlinedButton(
+                            onClick = onRetryLowerQuality,
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, androidx.compose.ui.graphics.Color.White.copy(alpha = 0.28f)),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+                        ) {
+                            Text("Probar en 480p", color = androidx.compose.ui.graphics.Color.White)
+                        }
+                    }
+                }
             }
+        }
+    }
+}
+
+@Composable
+private fun TubeOverlayIcon(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    tooltip: (String) -> Unit,
+    enabled: Boolean = true,
+    selected: Boolean = false,
+    onClick: () -> Unit
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val currentTooltip by rememberUpdatedState(tooltip)
+    DisposableEffect(hovered, label) {
+        if (hovered) currentTooltip(label)
+        onDispose { if (hovered) currentTooltip("") }
+    }
+    IconButton(
+        onClick = onClick,
+        modifier = Modifier.size(34.dp).hoverable(interaction),
+        enabled = enabled
+    ) {
+        Icon(
+            icon,
+            contentDescription = label,
+            modifier = Modifier.size(19.dp),
+            tint = when {
+                !enabled -> androidx.compose.ui.graphics.Color.White.copy(alpha = 0.34f)
+                selected -> MaterialTheme.colorScheme.primary
+                else -> androidx.compose.ui.graphics.Color.White
+            }
+        )
+    }
+}
+
+@Composable
+private fun TubeOverlayPill(
+    text: String,
+    selected: Boolean,
+    tooltipLabel: String? = null,
+    onTooltip: ((String) -> Unit)? = null,
+    onClick: () -> Unit
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val currentTooltip by rememberUpdatedState(onTooltip)
+    DisposableEffect(hovered, tooltipLabel) {
+        if (hovered && !tooltipLabel.isNullOrBlank()) currentTooltip?.invoke(tooltipLabel)
+        onDispose { if (hovered && !tooltipLabel.isNullOrBlank()) currentTooltip?.invoke("") }
+    }
+    val accent = MaterialTheme.colorScheme.primary
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.hoverable(interaction),
+        shape = CircleShape,
+        color = if (selected) accent.copy(alpha = 0.24f) else androidx.compose.ui.graphics.Color.White.copy(alpha = 0.14f),
+        border = BorderStroke(
+            1.dp,
+            if (selected) accent.copy(alpha = 0.65f) else androidx.compose.ui.graphics.Color.White.copy(alpha = 0.18f)
+        )
+    ) {
+        Text(
+            text = text,
+            color = if (selected) accent else androidx.compose.ui.graphics.Color.White,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+        )
+    }
+}
+
+@Composable
+private fun <T> TubeOverlayChoices(
+    options: List<T>,
+    selected: T,
+    label: (T) -> String,
+    select: (T) -> Unit
+) {
+    Row(
+        Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        options.forEach { value ->
+            TubeOverlayPill(text = label(value), selected = value == selected) { select(value) }
         }
     }
 }
